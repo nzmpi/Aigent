@@ -1,2 +1,237 @@
-// Tables arrive in M2.
-export {};
+import {
+    pgTable,
+    uuid,
+    text,
+    boolean,
+    timestamp,
+    integer,
+    bigint,
+    numeric,
+    jsonb,
+    uniqueIndex,
+    index,
+    check,
+    primaryKey,
+} from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
+
+// Conventions
+// - Token amounts: token smallest units, numeric(78,0) (fits uint256). Use bigint in JS, never number.
+// - Addresses, bytes32 and tokens: lowercase 0x hex text. ETH is token address(0) (D20).
+const bigAmount = (name: string) => numeric(name, { precision: 78, scale: 0 });
+const createdAt = () =>
+    timestamp("created_at", { withTimezone: true }).notNull().defaultNow();
+const updatedAt = () =>
+    timestamp("updated_at", { withTimezone: true }).notNull().defaultNow();
+
+export const agents = pgTable("agents", {
+    id: uuid("id").primaryKey().defaultRandom(),
+    // bytes32 used in the factory salt (D15) and in requestId (D2).
+    agentId: text("agent_id").notNull().unique(),
+    name: text("name").notNull(),
+    createdAt: createdAt(),
+});
+
+// One AgentAccount contract. An agent can have several (D15).
+export const accounts = pgTable(
+    "accounts",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        agentId: uuid("agent_id")
+            .notNull()
+            .references(() => agents.id),
+        owner: text("owner").notNull(),
+        nonce: bigAmount("nonce").notNull(),
+        address: text("address").notNull().unique(),
+        createdAt: createdAt(),
+    },
+    (t) => [
+        uniqueIndex("accounts_salt_unique").on(t.owner, t.agentId, t.nonce),
+    ],
+);
+
+// Mirror of the onchain per-token policy (D16), kept by the watcher. Fail-fast only; the contract enforces.
+export const accountPolicies = pgTable(
+    "account_policies",
+    {
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        token: text("token").notNull(),
+        allowed: boolean("allowed").notNull(),
+        maxPerPayment: bigAmount("max_per_payment").notNull(),
+        maxPerWindow: bigAmount("max_per_window").notNull(),
+        // Off-chain only: above this the request is rejected without asking the owner. Null = none.
+        hardCeiling: bigAmount("hard_ceiling"),
+        updatedAt: updatedAt(),
+    },
+    (t) => [primaryKey({ columns: [t.accountId, t.token] })],
+);
+
+// Mirror of the onchain per-token recipient allowlist (D17). A row means allowed.
+export const accountRecipients = pgTable(
+    "account_recipients",
+    {
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        token: text("token").notNull(),
+        recipient: text("recipient").notNull(),
+        createdAt: createdAt(),
+    },
+    (t) => [primaryKey({ columns: [t.accountId, t.token, t.recipient] })],
+);
+
+export const PAYMENT_STATES = [
+    "received",
+    "queued",
+    "awaiting_approval",
+    "rejected",
+    "expired",
+    "submitted",
+    "included",
+    "confirmed",
+    "failed",
+] as const;
+export type PaymentState = (typeof PAYMENT_STATES)[number];
+
+export const paymentRequests = pgTable(
+    "payment_requests",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        agentId: uuid("agent_id")
+            .notNull()
+            .references(() => agents.id),
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        idempotencyKey: text("idempotency_key").notNull(),
+        // sha256 of the canonical request body: same key + other body = conflict.
+        requestHash: text("request_hash").notNull(),
+        // keccak256(abi.encode(agentId bytes32, idempotencyKey string)), the onchain nonce (D2).
+        requestId: text("request_id").notNull(),
+        token: text("token").notNull(),
+        recipient: text("recipient").notNull(),
+        amount: bigAmount("amount").notNull(),
+        purpose: text("purpose").notNull(),
+        state: text("state").$type<PaymentState>().notNull(),
+        reason: text("reason"),
+        // Set while the amount is reserved in reservations (queued and later).
+        windowIndex: bigint("window_index", { mode: "bigint" }),
+        createdAt: createdAt(),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        uniqueIndex("payment_requests_idem_unique").on(
+            t.agentId,
+            t.idempotencyKey,
+        ),
+        index("payment_requests_state_idx").on(t.state),
+        check(
+            "payment_requests_state_chk",
+            sql`${t.state} in ('received','queued','awaiting_approval','rejected','expired','submitted','included','confirmed','failed')`,
+        ),
+        check("payment_requests_amount_pos", sql`${t.amount} > 0`),
+    ],
+);
+
+// Reserved window spend per (account, token, windowIndex), D5. Changed only under the account row lock.
+export const reservations = pgTable(
+    "reservations",
+    {
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        token: text("token").notNull(),
+        windowIndex: bigint("window_index", { mode: "bigint" }).notNull(),
+        reserved: bigAmount("reserved").notNull().default("0"),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.accountId, t.token, t.windowIndex] }),
+        check("reservations_nonneg", sql`${t.reserved} >= 0`),
+    ],
+);
+
+/* Ledger (NAR shape). Double-entry per asset (D8): every entry has one token. */
+
+export const ledgerTransactions = pgTable("ledger_transactions", {
+    id: uuid("id").primaryKey().defaultRandom(),
+    type: text("type").notNull(),
+    referenceType: text("reference_type"),
+    referenceId: uuid("reference_id"),
+    createdAt: createdAt(),
+});
+
+// Append-only. Each transaction must balance per token: debits = credits.
+export const ledgerEntries = pgTable(
+    "ledger_entries",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        transactionId: uuid("transaction_id")
+            .notNull()
+            .references(() => ledgerTransactions.id),
+        accountType: text("account_type").notNull(),
+        accountId: uuid("account_id").references(() => accounts.id),
+        token: text("token").notNull(),
+        direction: text("direction").notNull(),
+        amount: bigAmount("amount").notNull(),
+        createdAt: createdAt(),
+    },
+    (t) => [
+        index("ledger_entries_account_idx").on(t.accountId, t.token),
+        check("ledger_direction_ok", sql`${t.direction} IN ('debit','credit')`),
+        check("ledger_amount_pos", sql`${t.amount} > 0`),
+    ],
+);
+
+/* Work queues. Workers claim rows with FOR UPDATE SKIP LOCKED. */
+
+export const jobs = pgTable(
+    "jobs",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        type: text("type").notNull(),
+        payload: jsonb("payload").notNull(),
+        status: text("status").notNull().default("pending"), // pending | done | failed
+        attempts: integer("attempts").notNull().default(0),
+        runAt: timestamp("run_at", { withTimezone: true })
+            .notNull()
+            .defaultNow(),
+        lastError: text("last_error"),
+        createdAt: createdAt(),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        index("jobs_due_idx").on(t.status, t.runAt),
+        check(
+            "jobs_status_chk",
+            sql`${t.status} in ('pending','done','failed')`,
+        ),
+    ],
+);
+
+// Written in the same transaction as the state change it reports.
+export const outbox = pgTable(
+    "outbox",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        channel: text("channel").notNull(),
+        payload: jsonb("payload").notNull(),
+        status: text("status").notNull().default("pending"), // pending | sent | failed
+        attempts: integer("attempts").notNull().default(0),
+        nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true })
+            .notNull()
+            .defaultNow(),
+        lastError: text("last_error"),
+        createdAt: createdAt(),
+        sentAt: timestamp("sent_at", { withTimezone: true }),
+    },
+    (t) => [
+        index("outbox_due_idx").on(t.status, t.nextAttemptAt),
+        check(
+            "outbox_status_chk",
+            sql`${t.status} in ('pending','sent','failed')`,
+        ),
+    ],
+);

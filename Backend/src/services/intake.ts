@@ -1,0 +1,266 @@
+import { createHash } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import type { PgDatabase } from "drizzle-orm/pg-core";
+import { encodeAbiParameters, isAddress, keccak256 } from "viem";
+import {
+    accountPolicies,
+    accountRecipients,
+    accounts,
+    agents,
+    paymentRequests,
+    reservations,
+} from "../db/schema.js";
+import { AppError } from "../errors.js";
+import { decide, hardRule, type Policy } from "./rules.js";
+
+// node-postgres db or a transaction.
+export type Database = PgDatabase<any, any, any>;
+
+export interface PaymentInput {
+    agentId: string; // agents.id
+    accountId: string;
+    idempotencyKey: string;
+    token: string; // address(0) = ETH
+    recipient: string;
+    amount: bigint;
+    purpose: string;
+}
+
+const MAX_UINT256 = 2n ** 256n - 1n;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validate(i: PaymentInput): PaymentInput {
+    const bad = (m: string) => new AppError(m, 400, "bad_request");
+    if (!UUID.test(i.agentId) || !UUID.test(i.accountId))
+        throw bad("Invalid agent or account id");
+    if (
+        typeof i.idempotencyKey !== "string" ||
+        i.idempotencyKey.length < 1 ||
+        i.idempotencyKey.length > 128
+    )
+        throw bad("Idempotency key must be 1-128 chars");
+    if (!isAddress(i.token, { strict: false })) throw bad("Invalid token");
+    if (
+        !isAddress(i.recipient, { strict: false }) ||
+        /^0x0{40}$/i.test(i.recipient)
+    )
+        throw bad("Invalid recipient");
+    if (
+        typeof i.amount !== "bigint" ||
+        i.amount <= 0n ||
+        i.amount > MAX_UINT256
+    )
+        throw bad("Amount must be a positive uint256");
+    if (typeof i.purpose !== "string" || i.purpose.length > 1000)
+        throw bad("Purpose must be at most 1000 chars");
+    return {
+        ...i,
+        token: i.token.toLowerCase(),
+        recipient: i.recipient.toLowerCase(),
+    };
+}
+
+async function loadPolicy(
+    db: Database,
+    accountId: string,
+    token: string,
+): Promise<Policy | undefined> {
+    const [p] = await db
+        .select()
+        .from(accountPolicies)
+        .where(
+            and(
+                eq(accountPolicies.accountId, accountId),
+                eq(accountPolicies.token, token),
+            ),
+        );
+    return (
+        p && {
+            allowed: p.allowed,
+            maxPerPayment: BigInt(p.maxPerPayment),
+            maxPerWindow: BigInt(p.maxPerWindow),
+            hardCeiling: p.hardCeiling === null ? null : BigInt(p.hardCeiling),
+        }
+    );
+}
+
+/**
+ * Takes a payment request from `received` to queued | awaiting_approval | rejected (D9).
+ * Order: hard rules (snapshot, no lock), idempotency, then reservation and state move under
+ * the account row lock. `windowIndex` = latest block.timestamp / 1 days (D5), from the caller.
+ * Returns the payment_requests row. Same key + same body replays it; other body is a 409.
+ */
+export async function intakePayment(
+    db: Database,
+    input: PaymentInput,
+    windowIndex: bigint,
+) {
+    const i = validate(input);
+    const [acct] = await db
+        .select({ id: accounts.id, chainAgentId: agents.agentId })
+        .from(accounts)
+        .innerJoin(agents, eq(agents.id, accounts.agentId))
+        .where(
+            and(eq(accounts.id, i.accountId), eq(accounts.agentId, i.agentId)),
+        );
+    if (!acct)
+        throw new AppError("Unknown account for agent", 404, "not_found");
+
+    // 1. Hard rules, fail fast without taking the account lock.
+    const hard = hardRule(await loadPolicy(db, acct.id, i.token), i.amount);
+
+    // 2. Idempotency. The insert commits alone: the `received` transition.
+    const requestHash = createHash("sha256")
+        .update(
+            JSON.stringify([
+                i.accountId,
+                i.token,
+                i.recipient,
+                i.amount.toString(),
+                i.purpose,
+            ]),
+        )
+        .digest("hex");
+    const requestId = keccak256(
+        encodeAbiParameters(
+            [{ type: "bytes32" }, { type: "string" }],
+            [acct.chainAgentId as `0x${string}`, i.idempotencyKey],
+        ),
+    );
+    let [row] = await db
+        .insert(paymentRequests)
+        .values({
+            agentId: i.agentId,
+            accountId: i.accountId,
+            idempotencyKey: i.idempotencyKey,
+            requestHash,
+            requestId,
+            token: i.token,
+            recipient: i.recipient,
+            amount: i.amount.toString(),
+            purpose: i.purpose,
+            state: "received",
+        })
+        .onConflictDoNothing({
+            target: [paymentRequests.agentId, paymentRequests.idempotencyKey],
+        })
+        .returning();
+    if (!row) {
+        [row] = await db
+            .select()
+            .from(paymentRequests)
+            .where(
+                and(
+                    eq(paymentRequests.agentId, i.agentId),
+                    eq(paymentRequests.idempotencyKey, i.idempotencyKey),
+                ),
+            );
+        if (row.requestHash !== requestHash)
+            throw new AppError(
+                "Idempotency key reused with a different request",
+                409,
+                "idempotency_conflict",
+            );
+        // Already decided: replay. Still `received` (crash or concurrent twin): finish it below.
+        // shortcut: a request left in received without a replay stays there; add a sweep when the executor (M3) lands.
+        if (row.state !== "received") return row;
+    }
+    const id = row.id;
+
+    // 3. State move, one transaction.
+    return db.transaction(async (tx) => {
+        const move = async (
+            set: Partial<typeof paymentRequests.$inferInsert>,
+        ) => {
+            const [r] = await tx
+                .update(paymentRequests)
+                .set({ ...set, updatedAt: sql`now()` })
+                .where(
+                    and(
+                        eq(paymentRequests.id, id),
+                        eq(paymentRequests.state, "received"),
+                    ),
+                )
+                .returning();
+            // A concurrent twin moved it first: return its result.
+            return (
+                r ??
+                (
+                    await tx
+                        .select()
+                        .from(paymentRequests)
+                        .where(eq(paymentRequests.id, id))
+                )[0]
+            );
+        };
+
+        if (hard) return move({ state: "rejected", reason: hard });
+
+        // Serializes all reservations of this account. NO KEY UPDATE: FK inserts on the account (KEY SHARE) don't wait.
+        await tx
+            .select({ id: accounts.id })
+            .from(accounts)
+            .where(eq(accounts.id, acct.id))
+            .for("no key update");
+        // Row lock too, so a concurrent hard-rule reject cannot land after our reservation.
+        const [cur] = await tx
+            .select()
+            .from(paymentRequests)
+            .where(eq(paymentRequests.id, id))
+            .for("update");
+        if (cur.state !== "received") return cur;
+
+        const policy = await loadPolicy(tx, acct.id, i.token);
+        const allowlisted =
+            (
+                await tx
+                    .select({ r: accountRecipients.recipient })
+                    .from(accountRecipients)
+                    .where(
+                        and(
+                            eq(accountRecipients.accountId, acct.id),
+                            eq(accountRecipients.token, i.token),
+                            eq(accountRecipients.recipient, i.recipient),
+                        ),
+                    )
+            ).length > 0;
+        const [res] = await tx
+            .select({ reserved: reservations.reserved })
+            .from(reservations)
+            .where(
+                and(
+                    eq(reservations.accountId, acct.id),
+                    eq(reservations.token, i.token),
+                    eq(reservations.windowIndex, windowIndex),
+                ),
+            );
+        const d = decide(
+            policy,
+            allowlisted,
+            BigInt(res?.reserved ?? 0),
+            i.amount,
+        );
+
+        if (d.state !== "queued") return move(d);
+        await tx
+            .insert(reservations)
+            .values({
+                accountId: acct.id,
+                token: i.token,
+                windowIndex,
+                reserved: i.amount.toString(),
+            })
+            .onConflictDoUpdate({
+                target: [
+                    reservations.accountId,
+                    reservations.token,
+                    reservations.windowIndex,
+                ],
+                set: {
+                    reserved: sql`${reservations.reserved} + ${i.amount.toString()}`,
+                    updatedAt: sql`now()`,
+                },
+            });
+        return move({ state: "queued", reason: null, windowIndex });
+    });
+}
