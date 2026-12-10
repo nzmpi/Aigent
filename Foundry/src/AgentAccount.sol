@@ -14,13 +14,16 @@ import {SafeTransferLib} from "solady/utils/SafeTransferLib.sol";
  * @dev Not upgradeable. The owner is fixed at deploy time.
  *
  * Two ways to pay, both over the same EIP-712 `PaymentIntent`:
- * - `pay`: signed by an unexpired session key. Token and recipient must be allowlisted, and the
- *   amount must fit the per-payment cap and the cap of the current window.
+ * - `pay`: signed by an unexpired session key. The token must be allowed, the recipient allowlisted
+ *   for that token, and the amount must fit the per-payment cap and the cap of the current window.
  * - `payWithApproval`: signed by the owner (EOA or ERC-1271). Skips caps and the recipient
  *   allowlist and does not count toward the window; the token must still be allowed.
  *
  * The domain binds chainId and verifyingContract = this account, and `requestId` is a one-time
  * nonce, so a signature pays exactly one intent, once, on one chain and one account.
+ *
+ * Native ETH is `token = address(0)`, with its own policy, window and allowlist like any ERC-20.
+ * State is written before every transfer, so a reentrant ETH recipient sees the payment as done.
  *
  * Known weakness of the fixed window (`windowIndex = block.timestamp / 1 days`): spending resets at
  * each UTC day boundary, so a session key can spend up to 2x `maxPerWindow` within a short span
@@ -46,6 +49,17 @@ contract AgentAccount is EIP712 {
         uint128 maxPerWindow;
     }
 
+    struct PolicyUpdate {
+        address token;
+        Policy policy;
+    }
+
+    struct RecipientUpdate {
+        address token;
+        address recipient;
+        bool allowed;
+    }
+
     /// @dev Session-key spend of one token in window `windowIndex`.
     struct WindowSpend {
         uint64 windowIndex;
@@ -63,7 +77,7 @@ contract AgentAccount is EIP712 {
     mapping(address token => WindowSpend) internal _windowSpend;
     /// @notice Session key => last valid timestamp (inclusive). 0 means not a session key.
     mapping(address key => uint256) public sessionKeyExpiry;
-    mapping(address recipient => bool) public isAllowedRecipient;
+    mapping(address token => mapping(address recipient => bool)) public isAllowedRecipient;
     /// @notice requestId => already paid. Doubles as the unordered nonce.
     mapping(bytes32 requestId => bool) public used;
 
@@ -73,8 +87,8 @@ contract AgentAccount is EIP712 {
     event PolicySet(address indexed token, bool allowed, uint128 maxPerPayment, uint128 maxPerWindow);
     event SessionKeyAdded(address indexed key, uint256 expiry);
     event SessionKeyRevoked(address indexed key);
-    event RecipientAdded(address indexed recipient);
-    event RecipientRemoved(address indexed recipient);
+    event RecipientSet(address indexed token, address indexed recipient, bool allowed);
+    event Received(address indexed from, uint256 amount);
     event Withdrawn(address indexed token, address indexed to, uint256 amount);
 
     error NotOwner();
@@ -98,6 +112,11 @@ contract AgentAccount is EIP712 {
         owner = owner_;
     }
 
+    /// @dev Kept to one event so a 2300-gas `transfer`/`send` into the account still succeeds.
+    receive() external payable {
+        emit Received(msg.sender, msg.value);
+    }
+
     /* ---------------------------------- payments ---------------------------------- */
 
     /// @notice Pays an intent signed by a valid session key, within policy and caps.
@@ -105,9 +124,9 @@ contract AgentAccount is EIP712 {
         (address key,,) = ECDSA.tryRecoverCalldata(hashIntent(intent), sessionSig);
         // Unknown, revoked and failed-recovery (address(0)) keys all have expiry 0.
         require(block.timestamp <= sessionKeyExpiry[key], InvalidSignature());
-        require(isAllowedRecipient[intent.recipient], RecipientNotAllowed());
 
         Policy memory p = _checkIntent(intent);
+        require(isAllowedRecipient[intent.token][intent.recipient], RecipientNotAllowed());
         require(intent.amount <= p.maxPerPayment, OverPaymentCap());
 
         uint256 spent = spentInWindow(intent.token) + intent.amount;
@@ -127,9 +146,12 @@ contract AgentAccount is EIP712 {
 
     /* -------------------------------- owner actions -------------------------------- */
 
-    function setPolicy(address token, Policy calldata newPolicy) external onlyOwner {
-        _policies[token] = newPolicy;
-        emit PolicySet(token, newPolicy.allowed, newPolicy.maxPerPayment, newPolicy.maxPerWindow);
+    function setPolicies(PolicyUpdate[] calldata updates) external onlyOwner {
+        for (uint256 i; i < updates.length; ++i) {
+            PolicyUpdate calldata u = updates[i];
+            _policies[u.token] = u.policy;
+            emit PolicySet(u.token, u.policy.allowed, u.policy.maxPerPayment, u.policy.maxPerWindow);
+        }
     }
 
     /// @param expiry Last timestamp (inclusive) at which the key may sign. Re-adding updates it.
@@ -144,19 +166,18 @@ contract AgentAccount is EIP712 {
         emit SessionKeyRevoked(key);
     }
 
-    function addRecipient(address recipient) external onlyOwner {
-        isAllowedRecipient[recipient] = true;
-        emit RecipientAdded(recipient);
+    function setRecipients(RecipientUpdate[] calldata updates) external onlyOwner {
+        for (uint256 i; i < updates.length; ++i) {
+            RecipientUpdate calldata u = updates[i];
+            isAllowedRecipient[u.token][u.recipient] = u.allowed;
+            emit RecipientSet(u.token, u.recipient, u.allowed);
+        }
     }
 
-    function removeRecipient(address recipient) external onlyOwner {
-        delete isAllowedRecipient[recipient];
-        emit RecipientRemoved(recipient);
-    }
-
+    /// @param token ERC-20 address, or address(0) for ETH.
     function withdraw(address token, address to, uint256 amount) external onlyOwner {
-        token.safeTransfer(to, amount);
         emit Withdrawn(token, to, amount);
+        _transfer(token, to, amount);
     }
 
     /* ------------------------------------ views ------------------------------------ */
@@ -194,7 +215,13 @@ contract AgentAccount is EIP712 {
 
     function _pay(PaymentIntent calldata intent, bool approved) internal {
         used[intent.requestId] = true;
-        intent.token.safeTransfer(intent.recipient, intent.amount);
         emit Paid(intent.requestId, intent.token, intent.recipient, intent.amount, approved);
+        _transfer(intent.token, intent.recipient, intent.amount);
+    }
+
+    /// @dev Reverts on failure. ETH forwards all gas; callers write state first.
+    function _transfer(address token, address to, uint256 amount) internal {
+        if (token == address(0)) to.safeTransferETH(amount);
+        else token.safeTransfer(to, amount);
     }
 }

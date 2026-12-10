@@ -19,6 +19,28 @@ contract MockSmartWallet is IERC1271 {
     }
 }
 
+/// @dev ETH recipient that calls back into the account once, with a prepared call, while receiving.
+contract ReentrantRecipient {
+    address internal target;
+    bytes internal callback;
+    bool public reentered;
+    bool public callbackOk;
+    bytes public callbackRet;
+
+    function arm(address target_, bytes calldata callback_) external {
+        target = target_;
+        callback = callback_;
+    }
+
+    receive() external payable {
+        if (reentered) return;
+        reentered = true;
+        (callbackOk, callbackRet) = target.call(callback);
+    }
+}
+
+contract EthRejecter {}
+
 contract AgentAccountTest is AccountFixture {
     /* ------------------------------- happy paths ------------------------------- */
 
@@ -73,10 +95,10 @@ contract AgentAccountTest is AccountFixture {
 
     function test_payWithApproval_erc1271Owner() public {
         MockSmartWallet wallet = new MockSmartWallet(owner);
-        AgentAccount acc = AgentAccount(factory.deploy(address(wallet), bytes32("agent-1")));
+        AgentAccount acc = AgentAccount(payable(factory.deploy(address(wallet), bytes32("agent-1"), 0)));
         usdc.mint(address(acc), 10e6);
         vm.prank(address(wallet));
-        acc.setPolicy(address(usdc), AgentAccount.Policy(true, 0, 0));
+        acc.setPolicies(_policy(address(usdc), AgentAccount.Policy(true, 0, 0)));
 
         AgentAccount.PaymentIntent memory intent = _intentFor(acc, address(usdc), alice, 10e6);
         acc.payWithApproval(intent, _sign(acc, ownerPk, intent));
@@ -87,6 +109,120 @@ contract AgentAccountTest is AccountFixture {
         vm.prank(owner);
         account.withdraw(address(usdc), owner, 1_000e6);
         assertEq(usdc.balanceOf(owner), 1_000e6);
+    }
+
+    /* ------------------------------- native ETH ------------------------------- */
+
+    function test_receiveEmits() public {
+        vm.deal(bob, 1 ether);
+        vm.expectEmit(address(account));
+        emit AgentAccount.Received(bob, 1 ether);
+        vm.prank(bob);
+        (bool ok,) = address(account).call{value: 1 ether}("");
+        assertTrue(ok);
+        assertEq(address(account).balance, FUNDING + 1 ether);
+    }
+
+    /// @dev `receive` fits the 2300-gas stipend: `gas: 0` plus value is exactly what `transfer`/`send` forward.
+    function test_receiveWithinTransferStipend() public {
+        vm.expectEmit(address(account));
+        emit AgentAccount.Received(address(this), 1 ether);
+        (bool ok,) = address(account).call{value: 1 ether, gas: 0}("");
+        assertTrue(ok);
+        assertEq(address(account).balance, FUNDING + 1 ether);
+    }
+
+    function test_payEth() public {
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, alice, 40e6);
+        vm.expectEmit(address(account));
+        emit AgentAccount.Paid(intent.requestId, ETH, alice, 40e6, false);
+        account.pay(intent, _sign(account, sessionPk, intent));
+
+        assertEq(alice.balance, 40e6);
+        assertEq(address(account).balance, FUNDING - 40e6);
+        assertEq(account.spentInWindow(ETH), 40e6);
+        assertEq(account.spentInWindow(address(usdc)), 0);
+    }
+
+    function test_payWithApprovalEth() public {
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, stranger, 5_000e6);
+        account.payWithApproval(intent, _sign(account, ownerPk, intent));
+        assertEq(stranger.balance, 5_000e6);
+        assertEq(account.spentInWindow(ETH), 0);
+    }
+
+    function test_withdrawEth() public {
+        vm.expectEmit(address(account));
+        emit AgentAccount.Withdrawn(ETH, owner, 1_000e6);
+        vm.prank(owner);
+        account.withdraw(ETH, owner, 1_000e6);
+        assertEq(owner.balance, 1_000e6);
+    }
+
+    /// @dev ETH has its own window: a full USDC window does not block ETH, and the ETH caps hold.
+    function test_I1_ethCapsAndWindowPerToken() public {
+        _payFull(PER_WINDOW);
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, alice, uint256(PER_PAYMENT) + 1);
+        bytes memory sig = _sign(account, sessionPk, intent);
+        vm.expectRevert(AgentAccount.OverPaymentCap.selector);
+        account.pay(intent, sig);
+
+        for (uint256 i; i < 2; ++i) {
+            intent = _intentFor(account, ETH, alice, PER_PAYMENT);
+            account.pay(intent, _sign(account, sessionPk, intent));
+        }
+        intent = _intentFor(account, ETH, alice, PER_WINDOW - 2 * PER_PAYMENT + 1);
+        sig = _sign(account, sessionPk, intent);
+        vm.expectRevert(AgentAccount.OverWindowCap.selector);
+        account.pay(intent, sig);
+    }
+
+    function test_payEthToRejecterReverts() public {
+        address rejecter = address(new EthRejecter());
+        vm.prank(owner);
+        account.setRecipients(_recipient(ETH, rejecter, true));
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, rejecter, 1e6);
+        bytes memory sig = _sign(account, sessionPk, intent);
+        vm.expectRevert();
+        account.pay(intent, sig);
+        assertFalse(account.used(intent.requestId));
+    }
+
+    /// @dev A recipient replaying its own intent from `receive` hits `used`, already set.
+    function test_reentrantEthRecipientCannotReplay() public {
+        ReentrantRecipient r = _reentrant();
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, address(r), 50e6);
+        bytes memory sig = _sign(account, sessionPk, intent);
+        r.arm(address(account), abi.encodeCall(AgentAccount.pay, (intent, sig)));
+
+        account.pay(intent, sig);
+        _assertCallbackReverted(r, AgentAccount.AlreadyUsed.selector);
+        assertEq(address(r).balance, 50e6);
+
+        // Same through the approval path.
+        ReentrantRecipient r2 = _reentrant();
+        intent = _intentFor(account, ETH, address(r2), 500e6);
+        sig = _sign(account, ownerPk, intent);
+        r2.arm(address(account), abi.encodeCall(AgentAccount.payWithApproval, (intent, sig)));
+        account.payWithApproval(intent, sig);
+        _assertCallbackReverted(r2, AgentAccount.AlreadyUsed.selector);
+        assertEq(address(r2).balance, 500e6);
+    }
+
+    /// @dev A recipient paying itself again from `receive` sees the window spend already counted.
+    function test_reentrantEthRecipientCannotExceedWindow() public {
+        ReentrantRecipient r = _reentrant();
+        AgentAccount.PaymentIntent memory first = _intentFor(account, ETH, alice, PER_PAYMENT);
+        account.pay(first, _sign(account, sessionPk, first));
+
+        AgentAccount.PaymentIntent memory outer = _intentFor(account, ETH, address(r), PER_PAYMENT);
+        AgentAccount.PaymentIntent memory inner = _intentFor(account, ETH, address(r), PER_PAYMENT);
+        r.arm(address(account), abi.encodeCall(AgentAccount.pay, (inner, _sign(account, sessionPk, inner))));
+
+        account.pay(outer, _sign(account, sessionPk, outer));
+        _assertCallbackReverted(r, AgentAccount.OverWindowCap.selector);
+        assertEq(account.spentInWindow(ETH), 2 * uint256(PER_PAYMENT));
+        assertEq(address(r).balance, PER_PAYMENT);
     }
 
     /* ------------------------------- I1: caps ------------------------------- */
@@ -146,8 +282,53 @@ contract AgentAccountTest is AccountFixture {
         account.pay(intent, sig);
     }
 
+    /// @dev The allowlist is per token: bob is allowed for USDC, not for ETH.
+    function test_I2_recipientAllowedPerToken() public {
+        AgentAccount.PaymentIntent memory intent = _intentFor(account, ETH, bob, 1e6);
+        bytes memory sig = _sign(account, sessionPk, intent);
+        vm.expectRevert(AgentAccount.RecipientNotAllowed.selector);
+        account.pay(intent, sig);
+
+        intent = _intent(bob, 1e6);
+        account.pay(intent, _sign(account, sessionPk, intent));
+        assertEq(usdc.balanceOf(bob), 1e6);
+    }
+
+    function test_setRecipientsAndPoliciesBatch() public {
+        AgentAccount.RecipientUpdate[] memory recipients = new AgentAccount.RecipientUpdate[](3);
+        recipients[0] = AgentAccount.RecipientUpdate(ETH, bob, true);
+        recipients[1] = AgentAccount.RecipientUpdate(address(otherToken), stranger, true);
+        recipients[2] = AgentAccount.RecipientUpdate(address(usdc), alice, false);
+        AgentAccount.PolicyUpdate[] memory policies = new AgentAccount.PolicyUpdate[](2);
+        policies[0] = AgentAccount.PolicyUpdate(address(otherToken), AgentAccount.Policy(true, 1, 2));
+        policies[1] = AgentAccount.PolicyUpdate(ETH, AgentAccount.Policy(false, 0, 0));
+
+        vm.startPrank(owner);
+        vm.expectEmit(address(account));
+        emit AgentAccount.RecipientSet(ETH, bob, true);
+        vm.expectEmit(address(account));
+        emit AgentAccount.RecipientSet(address(otherToken), stranger, true);
+        vm.expectEmit(address(account));
+        emit AgentAccount.RecipientSet(address(usdc), alice, false);
+        account.setRecipients(recipients);
+        vm.expectEmit(address(account));
+        emit AgentAccount.PolicySet(address(otherToken), true, 1, 2);
+        vm.expectEmit(address(account));
+        emit AgentAccount.PolicySet(ETH, false, 0, 0);
+        account.setPolicies(policies);
+        vm.stopPrank();
+
+        assertTrue(account.isAllowedRecipient(ETH, bob));
+        assertTrue(account.isAllowedRecipient(address(otherToken), stranger));
+        assertFalse(account.isAllowedRecipient(address(usdc), alice));
+        assertTrue(account.isAllowedRecipient(address(usdc), bob));
+        assertEq(account.policy(address(otherToken)).maxPerWindow, 2);
+        assertFalse(account.policy(ETH).allowed);
+        assertEq(account.policy(address(usdc)).maxPerPayment, PER_PAYMENT);
+    }
+
     function testFuzz_I2_tokenNotAllowed(address token) public {
-        vm.assume(token != address(usdc));
+        vm.assume(token != address(usdc) && token != ETH);
         AgentAccount.PaymentIntent memory intent = _intentFor(account, token, alice, 1e6);
         bytes memory sig = _sign(account, sessionPk, intent);
         vm.expectRevert(AgentAccount.TokenNotAllowed.selector);
@@ -161,7 +342,7 @@ contract AgentAccountTest is AccountFixture {
 
     function test_I2_removedRecipient() public {
         vm.prank(owner);
-        account.removeRecipient(alice);
+        account.setRecipients(_recipient(address(usdc), alice, false));
         AgentAccount.PaymentIntent memory intent = _intent(alice, 1e6);
         bytes memory sig = _sign(account, sessionPk, intent);
         vm.expectRevert(AgentAccount.RecipientNotAllowed.selector);
@@ -174,17 +355,19 @@ contract AgentAccountTest is AccountFixture {
         vm.assume(caller != owner);
         vm.startPrank(caller);
         vm.expectRevert(AgentAccount.NotOwner.selector);
-        account.setPolicy(address(usdc), AgentAccount.Policy(true, type(uint128).max, type(uint128).max));
+        account.setPolicies(_policy(address(usdc), AgentAccount.Policy(true, type(uint128).max, type(uint128).max)));
         vm.expectRevert(AgentAccount.NotOwner.selector);
         account.addSessionKey(caller, type(uint256).max);
         vm.expectRevert(AgentAccount.NotOwner.selector);
         account.revokeSessionKey(sessionKey);
         vm.expectRevert(AgentAccount.NotOwner.selector);
-        account.addRecipient(caller);
+        account.setRecipients(_recipient(ETH, caller, true));
         vm.expectRevert(AgentAccount.NotOwner.selector);
-        account.removeRecipient(alice);
+        account.setRecipients(_recipient(address(usdc), alice, false));
         vm.expectRevert(AgentAccount.NotOwner.selector);
         account.withdraw(address(usdc), caller, 1);
+        vm.expectRevert(AgentAccount.NotOwner.selector);
+        account.withdraw(ETH, caller, 1);
         vm.stopPrank();
     }
 
@@ -281,10 +464,11 @@ contract AgentAccountTest is AccountFixture {
     }
 
     function test_I7_crossAccountReplayReverts() public {
-        AgentAccount other = AgentAccount(factory.deploy(owner, bytes32("agent-2")));
+        // Same owner and agent, next nonce (D15).
+        AgentAccount other = AgentAccount(payable(factory.deploy(owner, bytes32("agent-1"), 1)));
         usdc.mint(address(other), FUNDING);
         vm.prank(owner);
-        other.setPolicy(address(usdc), AgentAccount.Policy(true, PER_PAYMENT, PER_WINDOW));
+        other.setPolicies(_policy(address(usdc), AgentAccount.Policy(true, PER_PAYMENT, PER_WINDOW)));
 
         AgentAccount.PaymentIntent memory intent = _intent(alice, 500e6);
         bytes memory sig = _sign(account, ownerPk, intent);
@@ -314,6 +498,18 @@ contract AgentAccountTest is AccountFixture {
     }
 
     /* ------------------------------- helpers ------------------------------- */
+
+    function _reentrant() internal returns (ReentrantRecipient r) {
+        r = new ReentrantRecipient();
+        vm.prank(owner);
+        account.setRecipients(_recipient(ETH, address(r), true));
+    }
+
+    function _assertCallbackReverted(ReentrantRecipient r, bytes4 selector) internal view {
+        assertTrue(r.reentered());
+        assertFalse(r.callbackOk());
+        assertEq(bytes4(r.callbackRet()), selector);
+    }
 
     /// @dev Pays `total` to alice with session-key payments of at most PER_PAYMENT each.
     function _payFull(uint256 total) internal {

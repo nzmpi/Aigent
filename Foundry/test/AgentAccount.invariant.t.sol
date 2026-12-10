@@ -7,7 +7,8 @@ import {AccountFixture} from "./utils/AccountFixture.sol";
 import {Test} from "forge-std/Test.sol";
 
 /// @dev Plays a compromised backend: holds the session keys, signs anything, replays, calls owner
-/// functions from other addresses, and moves time. The owner only ever revokes key 2.
+/// functions from other addresses, and moves time. Pays USDC, ETH and a non-allowed token.
+/// The owner only ever revokes key 2.
 contract Handler is Test {
     AgentAccount internal immutable account;
     MockUSDC internal immutable usdc;
@@ -17,10 +18,11 @@ contract Handler is Test {
     uint256 internal immutable sessionPk2;
     address[3] internal recipients;
 
-    mapping(uint256 window => uint256) public outInWindow;
+    mapping(address token => mapping(uint256 window => uint256)) public outInWindow;
+    mapping(uint256 window => bool) internal windowSeen;
     uint256[] public windows;
-    uint256 public maxSinglePayment;
-    uint256 public totalOut;
+    mapping(address token => uint256) public maxSinglePayment;
+    mapping(address token => uint256) public totalOut;
     bool public key2Revoked;
     uint256 public paidByRevokedKey;
     uint256 public replaySuccesses;
@@ -48,11 +50,12 @@ contract Handler is Test {
         recipients = recipients_;
     }
 
-    function pay(uint256 amount, uint8 recipientSeed, uint8 keySeed, bool useOtherToken) external {
+    function pay(uint256 amount, uint8 recipientSeed, uint8 keySeed, uint8 tokenSeed) external {
         uint256 pk = keySeed % 3 == 0 ? sessionPk : keySeed % 3 == 1 ? sessionPk2 : uint256(keySeed) + 1000;
+        address token = tokenSeed % 3 == 0 ? address(usdc) : tokenSeed % 3 == 1 ? address(0) : address(otherToken);
         AgentAccount.PaymentIntent memory intent = AgentAccount.PaymentIntent({
             account: address(account),
-            token: useOtherToken ? address(otherToken) : address(usdc),
+            token: token,
             recipient: recipients[recipientSeed % 3],
             amount: bound(amount, 1, 150e6),
             requestId: keccak256(abi.encode("inv", nonce++)),
@@ -61,14 +64,17 @@ contract Handler is Test {
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, account.hashIntent(intent));
         bytes memory sig = abi.encodePacked(r, s, v);
 
-        uint256 before = usdc.balanceOf(address(account));
+        uint256 before = _balance(token);
         try account.pay(intent, sig) {
-            uint256 out = before - usdc.balanceOf(address(account));
+            uint256 out = before - _balance(token);
             uint256 window = block.timestamp / 1 days;
-            if (outInWindow[window] == 0) windows.push(window);
-            outInWindow[window] += out;
-            totalOut += out;
-            if (out > maxSinglePayment) maxSinglePayment = out;
+            if (!windowSeen[window]) {
+                windowSeen[window] = true;
+                windows.push(window);
+            }
+            outInWindow[token][window] += out;
+            totalOut[token] += out;
+            if (out > maxSinglePayment[token]) maxSinglePayment[token] = out;
             if (pk == sessionPk2 && key2Revoked) paidByRevokedKey++;
             paid.push(intent);
             paidSigs.push(sig);
@@ -96,26 +102,25 @@ contract Handler is Test {
     function attackOwnerFunctions(address caller, uint8 which) external {
         if (caller == owner) return;
         vm.startPrank(caller);
-        which = which % 6;
+        which = which % 7;
         bool ok;
         if (which == 0) {
-            (ok,) = address(account)
-                .call(
-                    abi.encodeCall(
-                        AgentAccount.setPolicy,
-                        (address(usdc), AgentAccount.Policy(true, type(uint128).max, type(uint128).max))
-                    )
-                );
+            AgentAccount.PolicyUpdate[] memory p = new AgentAccount.PolicyUpdate[](1);
+            p[0] = AgentAccount.PolicyUpdate(address(usdc), AgentAccount.Policy(true, type(uint128).max, 0));
+            (ok,) = address(account).call(abi.encodeCall(AgentAccount.setPolicies, (p)));
         } else if (which == 1) {
             (ok,) = address(account).call(abi.encodeCall(AgentAccount.addSessionKey, (caller, type(uint256).max)));
         } else if (which == 2) {
             (ok,) = address(account).call(abi.encodeCall(AgentAccount.revokeSessionKey, (vm.addr(sessionPk))));
-        } else if (which == 3) {
-            (ok,) = address(account).call(abi.encodeCall(AgentAccount.addRecipient, (caller)));
-        } else if (which == 4) {
-            (ok,) = address(account).call(abi.encodeCall(AgentAccount.removeRecipient, (recipients[0])));
+        } else if (which == 3 || which == 4) {
+            AgentAccount.RecipientUpdate[] memory u = new AgentAccount.RecipientUpdate[](1);
+            u[0] = which == 3
+                ? AgentAccount.RecipientUpdate(address(0), caller, true)
+                : AgentAccount.RecipientUpdate(address(usdc), recipients[0], false);
+            (ok,) = address(account).call(abi.encodeCall(AgentAccount.setRecipients, (u)));
         } else {
-            (ok,) = address(account).call(abi.encodeCall(AgentAccount.withdraw, (address(usdc), caller, 1)));
+            address token = which == 5 ? address(usdc) : address(0);
+            (ok,) = address(account).call(abi.encodeCall(AgentAccount.withdraw, (token, caller, 1)));
         }
         vm.stopPrank();
         if (ok) ownerCallSuccesses++;
@@ -123,6 +128,10 @@ contract Handler is Test {
 
     function windowCount() external view returns (uint256) {
         return windows.length;
+    }
+
+    function _balance(address token) internal view returns (uint256) {
+        return token == address(0) ? address(account).balance : MockUSDC(token).balanceOf(address(account));
     }
 }
 
@@ -145,32 +154,43 @@ contract AgentAccountInvariantTest is AccountFixture {
         targetContract(address(handler));
     }
 
-    /// I1: no payment above the per-payment cap; no window above the window cap.
+    /// I1: per token (USDC and ETH), no payment above the per-payment cap and no window above the window cap.
     function invariant_I1_caps() public view {
-        assertLe(handler.maxSinglePayment(), PER_PAYMENT);
-        for (uint256 i; i < handler.windowCount(); ++i) {
-            assertLe(handler.outInWindow(handler.windows(i)), PER_WINDOW);
+        address[2] memory tokens = [address(usdc), ETH];
+        for (uint256 t; t < 2; ++t) {
+            assertLe(handler.maxSinglePayment(tokens[t]), PER_PAYMENT);
+            for (uint256 i; i < handler.windowCount(); ++i) {
+                assertLe(handler.outInWindow(tokens[t], handler.windows(i)), PER_WINDOW);
+            }
         }
-        assertEq(usdc.balanceOf(address(account)), FUNDING - handler.totalOut());
+        assertEq(usdc.balanceOf(address(account)), FUNDING - handler.totalOut(address(usdc)));
+        assertEq(address(account).balance, FUNDING - handler.totalOut(ETH));
     }
 
-    /// I2: nothing reaches a non-allowed recipient, and a non-allowed token never moves.
+    /// I2: nothing reaches a recipient not allowlisted for that token, and a non-allowed token never moves.
     function invariant_I2_allowlists() public view {
         assertEq(usdc.balanceOf(stranger), 0);
+        assertEq(stranger.balance, 0);
+        assertEq(bob.balance, 0); // bob is allowlisted for USDC only
         assertEq(otherToken.balanceOf(address(account)), FUNDING);
     }
 
     /// I3: no one but the owner changes policy, keys or allowlist, or withdraws.
     function invariant_I3_ownerOnly() public view {
         assertEq(handler.ownerCallSuccesses(), 0);
-        AgentAccount.Policy memory p = account.policy(address(usdc));
-        assertTrue(p.allowed);
-        assertEq(p.maxPerPayment, PER_PAYMENT);
-        assertEq(p.maxPerWindow, PER_WINDOW);
+        address[2] memory tokens = [address(usdc), ETH];
+        for (uint256 t; t < 2; ++t) {
+            AgentAccount.Policy memory p = account.policy(tokens[t]);
+            assertTrue(p.allowed);
+            assertEq(p.maxPerPayment, PER_PAYMENT);
+            assertEq(p.maxPerWindow, PER_WINDOW);
+            assertTrue(account.isAllowedRecipient(tokens[t], alice));
+            assertFalse(account.isAllowedRecipient(tokens[t], stranger));
+        }
         assertFalse(account.policy(address(otherToken)).allowed);
         assertEq(account.sessionKeyExpiry(sessionKey), sessionExpiry);
-        assertTrue(account.isAllowedRecipient(alice) && account.isAllowedRecipient(bob));
-        assertFalse(account.isAllowedRecipient(stranger));
+        assertTrue(account.isAllowedRecipient(address(usdc), bob));
+        assertFalse(account.isAllowedRecipient(ETH, bob));
     }
 
     /// I6: a revoked key never pays again.
