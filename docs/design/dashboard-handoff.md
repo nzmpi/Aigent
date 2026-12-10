@@ -26,7 +26,7 @@ Stack: React + Vite + Tailwind 4 (per PLAN.md). Dark theme only. Sample data in 
 - Queue item: avatar, agent, amount, time left (white; amber under 5 min; red under 2 min; grey "Expired" at 0). The selected item has the raised bg and the strong line.
 - Detail card:
   - Agent name, then the amount + USDC.
-  - One reason chip: "6× per-tx cap", "Over daily limit" or "AI flag".
+  - One reason chip: "{n}× per-tx cap", "Over daily limit", "New recipient" or "AI flag".
   - Countdown ring, 76px.
   - Rows:
     - To: short address, label, "New recipient" chip when the recipient is not on the allowlist.
@@ -59,6 +59,7 @@ Stack: React + Vite + Tailwind 4 (per PLAN.md). Dark theme only. Sample data in 
   - Session key: short address · "expires in X" / "revoked", Revoke → inline "Revoke key?" [Cancel] [Revoke].
   - Footer line: "Changes are owner transactions."
   - Allowlist add/remove and revoke each send one owner tx. Exact contract functions come from M1.
+  - Wallet refused or tx reverted: danger banner "Not saved. Nothing changed." + Retry, inputs keep their values.
 
 ### Payments
 - Filters (aria-pressed): All · Active (received, queued, awaiting_approval, submitted, included) · Confirmed · Closed (rejected, expired, failed). Search matches agent, address, label and tx hash.
