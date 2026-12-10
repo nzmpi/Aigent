@@ -1,5 +1,5 @@
 // Ledger on real Postgres: balance per token, replay idempotency, balance sums.
-import { count } from "drizzle-orm";
+import { count, eq } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import {
     accountBalance,
@@ -198,12 +198,42 @@ try {
         token: USDC,
         amount: 50n,
     });
-    await postHotWalletTopUp(db, {
-        sourceKey: "0xdd:2",
+    const [topPr] = await db
+        .insert(s.paymentRequests)
+        .values({
+            agentId: agent.id,
+            accountId: A,
+            idempotencyKey: "k-top",
+            requestHash: "h2",
+            requestId: "0x" + "01".repeat(32),
+            token: USDC,
+            recipient: "0x" + "55".repeat(20), // the hot wallet
+            amount: "25",
+            purpose: "top-up",
+            state: "confirmed",
+        })
+        .returning();
+    const top = {
+        sourceKey: "payment:" + topPr.id,
+        paymentId: topPr.id,
         accountId: A,
         token: USDC,
         amount: 25n,
-    });
+    };
+    ok((await postHotWalletTopUp(db, top)) !== null, "top-up posted");
+    ok(
+        (await postPayment(db, top)) === null,
+        "same payment as postPayment: same key, no double debit",
+    );
+    const [topTx] = await db
+        .select()
+        .from(s.ledgerTransactions)
+        .where(eq(s.ledgerTransactions.sourceKey, top.sourceKey));
+    ok(
+        topTx.referenceId === topPr.id &&
+            topTx.referenceType === "payment_request",
+        "top-up keeps the payment_request reference",
+    );
     await postWithdrawal(db, {
         sourceKey: "0xee:0",
         accountId: A,
