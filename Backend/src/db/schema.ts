@@ -187,6 +187,33 @@ export const ledgerEntries = pgTable(
     ],
 );
 
+/* Key store (D10). Private keys AES-256-GCM encrypted; never plaintext. */
+
+export const KEY_KINDS = ["session", "relayer", "hot_wallet"] as const;
+export type KeyKind = (typeof KEY_KINDS)[number];
+
+export const keyStore = pgTable(
+    "key_store",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        kind: text("kind").$type<KeyKind>().notNull(),
+        address: text("address").notNull().unique(),
+        // hex: scrypt salt, GCM iv, GCM auth tag, ciphertext. Salt and iv are fresh per record.
+        salt: text("salt").notNull(),
+        iv: text("iv").notNull(),
+        authTag: text("auth_tag").notNull(),
+        ciphertext: text("ciphertext").notNull(),
+        createdAt: createdAt(),
+    },
+    (t) => [
+        index("key_store_kind_idx").on(t.kind),
+        check(
+            "key_store_kind_chk",
+            sql`${t.kind} in ('session','relayer','hot_wallet')`,
+        ),
+    ],
+);
+
 /* Work queues. Workers claim rows with FOR UPDATE SKIP LOCKED. */
 
 export const jobs = pgTable(
