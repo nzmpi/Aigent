@@ -1,0 +1,16 @@
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+solc = "0.8.36"
+ignored_warnings_from = ["lib/"]
+
+[fmt]
+sort_imports = true
+
+[lint]
+lint_on_build = false
+
+[rpc_endpoints]
+anvil = "${RPC_URL}"
+base_sepolia = "${BASE_SEPOLIA_RPC_URL}"

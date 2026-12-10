@@ -1,0 +1,27 @@
+# Local dev only: Postgres and anvil. Ports bind to 127.0.0.1.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aigent
+      POSTGRES_PASSWORD: aigent
+      POSTGRES_DB: aigent
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aigent"]
+      interval: 5s
+      retries: 10
+
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.5.1
+    entrypoint: ["anvil"]
+    # Fixed 1 s block time; deterministic chain id 31337.
+    command: ["--host", "0.0.0.0", "--block-time", "1", "--chain-id", "31337"]
+    ports:
+      - "127.0.0.1:8545:8545"
+
+volumes:
+  pgdata:
