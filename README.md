@@ -17,7 +17,8 @@ git clone --recurse-submodules <repo>   # or: git submodule update --init --recu
 docker compose up -d                    # Postgres :5432, anvil :8545 (1 s blocks)
 
 cd Backend && cp .env.example .env && npm ci
-npm run build && npm test
+npm run db:migrate
+npm run build && npm test                # needs Postgres; tests use throwaway DBs
 npm run dev                             # http://127.0.0.1:3000/health
 
 cd ../Dashboard && cp .env.example .env && npm ci
