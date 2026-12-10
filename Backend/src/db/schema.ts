@@ -160,6 +160,8 @@ export const ledgerTransactions = pgTable("ledger_transactions", {
     type: text("type").notNull(),
     referenceType: text("reference_type"),
     referenceId: uuid("reference_id"),
+    // Idempotency per source event, e.g. "<txHash>:<logIndex>" or "payment:<id>". A replay posts nothing.
+    sourceKey: text("source_key").unique(),
     createdAt: createdAt(),
 });
 
