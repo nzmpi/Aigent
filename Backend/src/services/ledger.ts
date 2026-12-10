@@ -40,29 +40,32 @@ export async function postLedger(
     if (lines.length === 0) return null;
 
     // Replay: the unique sourceKey makes this insert a no-op, so no entries are added twice.
-    const [row] = await tx
-        .insert(ledgerTransactions)
-        .values({
-            type: t.type,
-            sourceKey: t.sourceKey,
-            referenceType: t.referenceType ?? null,
-            referenceId: t.referenceId ?? null,
-        })
-        .onConflictDoNothing({ target: ledgerTransactions.sourceKey })
-        .returning({ id: ledgerTransactions.id });
-    if (!row) return null;
+    // One DB transaction (a savepoint inside a caller's): a failed entries insert must not leave the sourceKey taken.
+    return tx.transaction(async (db) => {
+        const [row] = await db
+            .insert(ledgerTransactions)
+            .values({
+                type: t.type,
+                sourceKey: t.sourceKey,
+                referenceType: t.referenceType ?? null,
+                referenceId: t.referenceId ?? null,
+            })
+            .onConflictDoNothing({ target: ledgerTransactions.sourceKey })
+            .returning({ id: ledgerTransactions.id });
+        if (!row) return null;
 
-    await tx.insert(ledgerEntries).values(
-        lines.map((l) => ({
-            transactionId: row.id,
-            accountType: l.account,
-            accountId: l.accountId ?? null,
-            token: l.token,
-            direction: l.direction,
-            amount: l.amount.toString(),
-        })),
-    );
-    return row.id;
+        await db.insert(ledgerEntries).values(
+            lines.map((l) => ({
+                transactionId: row.id,
+                accountType: l.account,
+                accountId: l.accountId ?? null,
+                token: l.token,
+                direction: l.direction,
+                amount: l.amount.toString(),
+            })),
+        );
+        return row.id;
+    });
 }
 
 export interface Move {
@@ -117,9 +120,15 @@ export const postPayment = (tx: Database, m: Move & { paymentId: string }) =>
 export const postWithdrawal = (tx: Database, m: Move) =>
     move(tx, "withdrawal", m, false, "external");
 
-// Hot-wallet top-up (D6): account -> the agent's hot wallet.
-export const postHotWalletTopUp = (tx: Database, m: Move) =>
-    move(tx, "hot_wallet_topup", m, false, "hot_wallet");
+// Hot-wallet top-up (D6): a pay() from the account to the agent's hot wallet. sourceKey: "payment:<id>", same as postPayment.
+export const postHotWalletTopUp = (
+    tx: Database,
+    m: Move & { paymentId: string },
+) =>
+    move(tx, "hot_wallet_topup", m, false, "hot_wallet", {
+        referenceType: "payment_request",
+        referenceId: m.paymentId,
+    });
 
 // Balance is always a sum of entries, never a stored counter.
 export async function accountBalance(

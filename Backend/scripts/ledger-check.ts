@@ -104,6 +104,43 @@ try {
         "zero lines skipped",
     );
 
+    const before = await rows();
+    const ghost = "00000000-0000-4000-8000-000000000000";
+    const bad = {
+        type: "t",
+        sourceKey: "0xbad:0",
+        lines: [
+            {
+                account: "account" as const,
+                accountId: ghost,
+                token: USDC,
+                direction: "debit" as const,
+                amount: 5n,
+            },
+            line(USDC, "credit", 5n),
+        ],
+    };
+    await throws(
+        postLedger(db, bad),
+        "unknown accountId throws",
+        /foreign key|violates|Failed query/i,
+    );
+    ok((await rows()) === before, "failed entries insert leaves no header row");
+    ok(
+        (await postLedger(db, {
+            ...bad,
+            lines: [{ ...bad.lines[0], accountId: A }, bad.lines[1]],
+        })) !== null,
+        "retry with valid line posts",
+    );
+    ok((await accountBalance(db, A, USDC)) === 5n, "retry balance");
+    await postWithdrawal(db, {
+        sourceKey: "0xbad:1",
+        accountId: A,
+        token: USDC,
+        amount: 5n,
+    });
+
     const f1 = {
         sourceKey: "0xaa:0",
         accountId: A,
@@ -115,7 +152,7 @@ try {
         (await postFunding(db, f1)) === null,
         "replay of same source event posts nothing",
     );
-    ok((await rows()) === 1, "replay left one transaction");
+    ok((await rows()) === before + 3, "replay left one transaction");
     ok(
         (await accountBalance(db, A, USDC)) === 1000n,
         "balance not doubled by replay",
