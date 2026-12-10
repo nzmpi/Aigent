@@ -14,6 +14,7 @@ contract Deploy is Script {
         AgentAccountFactory factory = new AgentAccountFactory();
         vm.stopBroadcast();
 
+        vm.createDir("deployments", true);
         string memory k = "deploy";
         vm.serializeUint(k, "chainId", block.chainid);
         vm.serializeAddress(k, "usdc", address(usdc));

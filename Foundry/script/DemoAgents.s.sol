@@ -57,6 +57,7 @@ contract DemoAgents is Script {
         vm.serializeAddress(k, "owner", owner);
         vm.serializeBytes32(k, "agentIds", agentIds);
         vm.serializeAddress(k, "sessionKeys", sessionKeys);
+        vm.serializeUint(k, "nonce", nonce);
         string memory json = vm.serializeAddress(k, "accounts", accounts);
         vm.writeJson(json, "deployments/demo-agents.json");
     }
