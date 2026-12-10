@@ -1,3 +1,6 @@
 .claude
 CLAUDE.md
 PLAN.md
+.env
+node_modules/
+dist/
