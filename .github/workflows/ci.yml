@@ -41,6 +41,7 @@ jobs:
       - run: npm ci
       - name: Check formatting
         run: npm run format && git diff --exit-code -- .
+      - run: npm run typecheck
       - run: npm run build
       - run: npm test
 
