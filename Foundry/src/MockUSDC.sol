@@ -73,4 +73,9 @@ contract MockUSDC is ERC20 {
     function _versionHash() internal pure override returns (bytes32) {
         return keccak256("2");
     }
+
+    /// @dev Real USDC gives Permit2 no allowance; Solady's default would give it an unlimited one.
+    function _givePermit2InfiniteAllowance() internal pure override returns (bool) {
+        return false;
+    }
 }

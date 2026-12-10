@@ -20,6 +20,8 @@ contract MockUSDCTest is Test {
         assertEq(usdc.decimals(), 6);
         assertEq(usdc.name(), "USD Coin");
         assertEq(usdc.symbol(), "USDC");
+        // Like real USDC, no implicit Permit2 allowance.
+        assertEq(usdc.allowance(from, 0x000000000022D473030F116dDEE9F6B43aC78BA3), 0);
     }
 
     /// @dev Pins the EIP-712 domain clients (x402) must use: "USD Coin", version "2".

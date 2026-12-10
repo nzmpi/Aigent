@@ -202,6 +202,11 @@ contract AgentAccountTest is AccountFixture {
 
     function testFuzz_I6_expiredKeyCannotSpend(uint256 late) public {
         uint256 expiry = account.sessionKeyExpiry(sessionKey);
+        // Expiry is inclusive: the key still pays at exactly `expiry`.
+        vm.warp(expiry);
+        AgentAccount.PaymentIntent memory atExpiry = _intent(alice, 1e6);
+        account.pay(atExpiry, _sign(account, sessionPk, atExpiry));
+
         vm.warp(bound(late, expiry + 1, expiry + 3650 days));
         AgentAccount.PaymentIntent memory intent = _intent(alice, 1e6);
         bytes memory sig = _sign(account, sessionPk, intent);
@@ -265,6 +270,11 @@ contract AgentAccountTest is AccountFixture {
     function testFuzz_I7_expiredApprovalReverts(uint256 late) public {
         AgentAccount.PaymentIntent memory intent = _intent(alice, 500e6);
         bytes memory sig = _sign(account, ownerPk, intent);
+        // Deadline is inclusive: an approval with the same deadline still pays at exactly that time.
+        AgentAccount.PaymentIntent memory atDeadline = _intent(alice, 500e6);
+        vm.warp(atDeadline.deadline);
+        account.payWithApproval(atDeadline, _sign(account, ownerPk, atDeadline));
+
         vm.warp(bound(late, intent.deadline + 1, intent.deadline + 3650 days));
         vm.expectRevert(AgentAccount.Expired.selector);
         account.payWithApproval(intent, sig);
