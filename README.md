@@ -41,7 +41,7 @@ forge script script/Deploy.s.sol     --rpc-url $RPC_URL --broadcast   # MockUSDC
 forge script script/DemoAgents.s.sol --rpc-url $RPC_URL --broadcast   # N demo agents
 ```
 
-Output (gitignored, read by the backend later): `Foundry/deployments/anvil.json` (`chainId`, `usdc`, `factory`) and `Foundry/deployments/demo-agents.json` (`owner`, `accounts[]`, `agentIds[]`, `sessionKeys[]`). Each agent gets USDC and ETH, policies for USDC and ETH, two allowlisted recipients (mnemonic indices 2, 3) and a session key (index 10+i). Tunables (`N_AGENTS`, caps, funding, `AGENT_NONCE`) are listed in `Foundry/script/DemoAgents.s.sol`; bump `AGENT_NONCE` to deploy a fresh set on the same chain. A fresh anvil needs `Deploy` again.
+Output (gitignored, read by the backend later): `Foundry/deployments/anvil.json` (`chainId`, `usdc`, `factory`) and `Foundry/deployments/demo-agents.json` (`owner`, `nonce`, `accounts[]`, `agentIds[]`, `sessionKeys[]`). Each agent gets USDC and ETH, policies for USDC and ETH, two allowlisted recipients (mnemonic indices 2, 3) and a session key (index 10+i). Tunables (`N_AGENTS`, caps, funding, `AGENT_NONCE`) are listed in `Foundry/script/DemoAgents.s.sol`; bump `AGENT_NONCE` to deploy a fresh set on the same chain. A fresh anvil needs `Deploy` again.
 
 ## LLM (Ollama, not set up yet)
 
