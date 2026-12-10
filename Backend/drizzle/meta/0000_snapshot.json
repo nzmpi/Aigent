@@ -1,5 +1,5 @@
 {
-  "id": "e2492df0-9ef2-48a0-b879-9e5a3424046e",
+  "id": "4c5ad7e0-3660-4648-8add-c0eec9ca4a12",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -766,27 +766,6 @@
             },
             {
               "expression": "idempotency_key",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "payment_requests_request_id_unique": {
-          "name": "payment_requests_request_id_unique",
-          "columns": [
-            {
-              "expression": "account_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "request_id",
               "isExpression": false,
               "asc": true,
               "nulls": "last"

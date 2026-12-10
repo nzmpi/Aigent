@@ -176,6 +176,28 @@ try {
         .where(eq(s.paymentRequests.state, "received"));
     ok(inDb.length === 0, "no request left in received");
 
+    // Crash after step 2: the row stays `received` with no reservation. A replay finishes it.
+    const crashed = req({ accountId: a2.id, amount: 30n });
+    const first = await intakePayment(db, crashed, W + 3n);
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "received", reason: null, windowIndex: null })
+        .where(eq(s.paymentRequests.id, first.id));
+    await db
+        .delete(s.reservations)
+        .where(eq(s.reservations.windowIndex, W + 3n));
+    const resumed = await intakePayment(db, crashed, W + 3n);
+    ok(
+        resumed.id === first.id &&
+            resumed.state === "queued" &&
+            resumed.windowIndex === W + 3n,
+        "replay finishes a request left in received",
+    );
+    ok(
+        (await reserved(a2.id, USDC, W + 3n)) === 30n,
+        "replay of received takes the reservation",
+    );
+
     // Race 1: 60 concurrent distinct requests of 10 vs cap 250 on a1.
     const race = await Promise.all(
         Array.from({ length: 60 }, () => intakePayment(db, req(), W)),

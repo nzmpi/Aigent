@@ -125,5 +125,4 @@ CREATE INDEX "jobs_due_idx" ON "jobs" USING btree ("status","run_at");--> statem
 CREATE INDEX "ledger_entries_account_idx" ON "ledger_entries" USING btree ("account_id","token");--> statement-breakpoint
 CREATE INDEX "outbox_due_idx" ON "outbox" USING btree ("status","next_attempt_at");--> statement-breakpoint
 CREATE UNIQUE INDEX "payment_requests_idem_unique" ON "payment_requests" USING btree ("agent_id","idempotency_key");--> statement-breakpoint
-CREATE UNIQUE INDEX "payment_requests_request_id_unique" ON "payment_requests" USING btree ("account_id","request_id");--> statement-breakpoint
 CREATE INDEX "payment_requests_state_idx" ON "payment_requests" USING btree ("state");

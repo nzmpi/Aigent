@@ -126,10 +126,6 @@ export const paymentRequests = pgTable(
             t.agentId,
             t.idempotencyKey,
         ),
-        uniqueIndex("payment_requests_request_id_unique").on(
-            t.accountId,
-            t.requestId,
-        ),
         index("payment_requests_state_idx").on(t.state),
         check(
             "payment_requests_state_chk",

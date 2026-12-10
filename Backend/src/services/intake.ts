@@ -162,6 +162,7 @@ export async function intakePayment(
                 "idempotency_conflict",
             );
         // Already decided: replay. Still `received` (crash or concurrent twin): finish it below.
+        // shortcut: a request left in received without a replay stays there; add a sweep when the executor (M3) lands.
         if (row.state !== "received") return row;
     }
     const id = row.id;
@@ -195,12 +196,12 @@ export async function intakePayment(
 
         if (hard) return move({ state: "rejected", reason: hard });
 
-        // Serializes all reservations of this account.
+        // Serializes all reservations of this account. NO KEY UPDATE: FK inserts on the account (KEY SHARE) don't wait.
         await tx
             .select({ id: accounts.id })
             .from(accounts)
             .where(eq(accounts.id, acct.id))
-            .for("update");
+            .for("no key update");
         // Row lock too, so a concurrent hard-rule reject cannot land after our reservation.
         const [cur] = await tx
             .select()
