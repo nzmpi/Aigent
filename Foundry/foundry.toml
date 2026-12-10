@@ -4,6 +4,7 @@ out = "out"
 libs = ["lib"]
 solc = "0.8.36"
 ignored_warnings_from = ["lib/"]
+fs_permissions = [{ access = "read-write", path = "./deployments" }]
 
 [fmt]
 sort_imports = true
