@@ -111,6 +111,19 @@ contract AgentAccountTest is AccountFixture {
         assertEq(usdc.balanceOf(owner), 1_000e6);
     }
 
+    /// @dev Zero recipient or withdraw target would burn ETH, so both revert; removing zero is allowed.
+    function test_zeroRecipientAndWithdrawTargetRevert() public {
+        vm.startPrank(owner);
+        vm.expectRevert(AgentAccount.ZeroAddress.selector);
+        account.setRecipients(_recipient(ETH, address(0), true));
+        account.setRecipients(_recipient(ETH, address(0), false));
+        vm.expectRevert(AgentAccount.ZeroAddress.selector);
+        account.withdraw(ETH, address(0), 1);
+        vm.expectRevert(AgentAccount.ZeroAddress.selector);
+        account.withdraw(address(usdc), address(0), 1);
+        vm.stopPrank();
+    }
+
     /* ------------------------------- native ETH ------------------------------- */
 
     function test_receiveEmits() public {

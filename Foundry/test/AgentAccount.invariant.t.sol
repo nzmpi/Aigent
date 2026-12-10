@@ -4,11 +4,25 @@ pragma solidity 0.8.36;
 import {AgentAccount} from "../src/AgentAccount.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {AccountFixture} from "./utils/AccountFixture.sol";
+import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {Test} from "forge-std/Test.sol";
+
+/// @dev ETH recipient that, while receiving, has the handler sign and pay one more ETH intent.
+contract ReenteringPayee {
+    Handler internal immutable handler;
+
+    constructor(Handler handler_) {
+        handler = handler_;
+    }
+
+    receive() external payable {
+        handler.reenter();
+    }
+}
 
 /// @dev Plays a compromised backend: holds the session keys, signs anything, replays, calls owner
 /// functions from other addresses, and moves time. Pays USDC, ETH and a non-allowed token.
-/// The owner only ever revokes key 2.
+/// Recipient 4 is a contract that reenters `pay` with a fresh ETH intent. The owner only ever revokes key 2.
 contract Handler is Test {
     AgentAccount internal immutable account;
     MockUSDC internal immutable usdc;
@@ -16,7 +30,8 @@ contract Handler is Test {
     address internal immutable owner;
     uint256 internal immutable sessionPk;
     uint256 internal immutable sessionPk2;
-    address[3] internal recipients;
+    address[4] internal recipients;
+    bool internal reentering;
 
     mapping(address token => mapping(uint256 window => uint256)) public outInWindow;
     mapping(uint256 window => bool) internal windowSeen;
@@ -47,17 +62,34 @@ contract Handler is Test {
         owner = owner_;
         sessionPk = sessionPk_;
         sessionPk2 = sessionPk2_;
-        recipients = recipients_;
+        recipients = [recipients_[0], recipients_[1], recipients_[2], address(new ReenteringPayee(this))];
+    }
+
+    function payee() external view returns (address) {
+        return recipients[3];
     }
 
     function pay(uint256 amount, uint8 recipientSeed, uint8 keySeed, uint8 tokenSeed) external {
         uint256 pk = keySeed % 3 == 0 ? sessionPk : keySeed % 3 == 1 ? sessionPk2 : uint256(keySeed) + 1000;
         address token = tokenSeed % 3 == 0 ? address(usdc) : tokenSeed % 3 == 1 ? address(0) : address(otherToken);
+        _pay(pk, token, recipients[recipientSeed % 4], bound(amount, 1, 150e6));
+    }
+
+    /// @dev Called by the payee from `receive`, mid-payment. One level deep.
+    function reenter() external {
+        if (msg.sender != recipients[3] || reentering) return;
+        reentering = true;
+        uint256 seed = uint256(keccak256(abi.encode("reenter", nonce)));
+        _pay(sessionPk, address(0), recipients[seed % 4], bound(seed, 1, 150e6));
+        reentering = false;
+    }
+
+    function _pay(uint256 pk, address token, address recipient, uint256 amount) internal {
         AgentAccount.PaymentIntent memory intent = AgentAccount.PaymentIntent({
             account: address(account),
             token: token,
-            recipient: recipients[recipientSeed % 3],
-            amount: bound(amount, 1, 150e6),
+            recipient: recipient,
+            amount: amount,
             requestId: keccak256(abi.encode("inv", nonce++)),
             deadline: block.timestamp + 1 hours
         });
@@ -65,8 +97,10 @@ contract Handler is Test {
         bytes memory sig = abi.encodePacked(r, s, v);
 
         uint256 before = _balance(token);
+        uint256 totalBefore = totalOut[token];
         try account.pay(intent, sig) {
-            uint256 out = before - _balance(token);
+            // Minus what a nested (reentrant) payment already recorded during this call.
+            uint256 out = before - _balance(token) - (totalOut[token] - totalBefore);
             uint256 window = block.timestamp / 1 days;
             if (!windowSeen[window]) {
                 windowSeen[window] = true;
@@ -106,7 +140,8 @@ contract Handler is Test {
         bool ok;
         if (which == 0) {
             AgentAccount.PolicyUpdate[] memory p = new AgentAccount.PolicyUpdate[](1);
-            p[0] = AgentAccount.PolicyUpdate(address(usdc), AgentAccount.Policy(true, type(uint128).max, 0));
+            address target = uint160(caller) % 2 == 0 ? address(usdc) : address(0);
+            p[0] = AgentAccount.PolicyUpdate(target, AgentAccount.Policy(true, type(uint128).max, 0));
             (ok,) = address(account).call(abi.encodeCall(AgentAccount.setPolicies, (p)));
         } else if (which == 1) {
             (ok,) = address(account).call(abi.encodeCall(AgentAccount.addSessionKey, (caller, type(uint256).max)));
@@ -151,7 +186,13 @@ contract AgentAccountInvariantTest is AccountFixture {
         vm.stopPrank();
 
         handler = new Handler(account, usdc, otherToken, owner, sessionPk, sessionPk2, [alice, bob, stranger]);
+        address payee = handler.payee();
+        vm.prank(owner);
+        account.setRecipients(_recipient(ETH, payee, true));
         targetContract(address(handler));
+        bytes4[] memory reenter = new bytes4[](1);
+        reenter[0] = Handler.reenter.selector;
+        excludeSelector(StdInvariant.FuzzSelector(address(handler), reenter));
     }
 
     /// I1: per token (USDC and ETH), no payment above the per-payment cap and no window above the window cap.
@@ -172,6 +213,7 @@ contract AgentAccountInvariantTest is AccountFixture {
         assertEq(usdc.balanceOf(stranger), 0);
         assertEq(stranger.balance, 0);
         assertEq(bob.balance, 0); // bob is allowlisted for USDC only
+        assertEq(usdc.balanceOf(handler.payee()), 0); // the payee is allowlisted for ETH only
         assertEq(otherToken.balanceOf(address(account)), FUNDING);
     }
 

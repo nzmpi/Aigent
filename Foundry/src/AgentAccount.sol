@@ -169,6 +169,7 @@ contract AgentAccount is EIP712 {
     function setRecipients(RecipientUpdate[] calldata updates) external onlyOwner {
         for (uint256 i; i < updates.length; ++i) {
             RecipientUpdate calldata u = updates[i];
+            require(!u.allowed || u.recipient != address(0), ZeroAddress());
             isAllowedRecipient[u.token][u.recipient] = u.allowed;
             emit RecipientSet(u.token, u.recipient, u.allowed);
         }
@@ -176,6 +177,7 @@ contract AgentAccount is EIP712 {
 
     /// @param token ERC-20 address, or address(0) for ETH.
     function withdraw(address token, address to, uint256 amount) external onlyOwner {
+        require(to != address(0), ZeroAddress());
         emit Withdrawn(token, to, amount);
         _transfer(token, to, amount);
     }
