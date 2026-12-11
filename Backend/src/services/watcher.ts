@@ -45,7 +45,7 @@ const PAY_FNS = parseAbi([
 ]);
 const USED = parseAbi(["function used(bytes32 requestId) view returns (bool)"]);
 const ETH = "0x0000000000000000000000000000000000000000";
-const CURSOR = "watcher";
+export const CURSOR = "watcher";
 
 interface Ctx {
     db: Database;

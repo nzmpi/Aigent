@@ -22,4 +22,13 @@ if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {
         config.WATCH_INTERVAL_MS,
         app.log,
     );
+
+    if (config.RECONCILE_INTERVAL_MS)
+        (await import("./services/reconcile.js")).startReconciler(
+            db,
+            getClient(),
+            config.USDC_ADDRESS,
+            config.RECONCILE_INTERVAL_MS,
+            app.log,
+        );
 }
