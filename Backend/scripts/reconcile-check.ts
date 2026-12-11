@@ -20,7 +20,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import * as s from "../src/db/schema.js";
 import { reconcileOnce } from "../src/services/reconcile.js";
-import { watchOnce } from "../src/services/watcher.js";
+import { startWatcher, watchOnce } from "../src/services/watcher.js";
 import { freshDb, ok } from "./lib/harness.js";
 
 const ETH = "0x0000000000000000000000000000000000000000";
@@ -191,6 +191,16 @@ try {
     await tick();
     ok((await reconcile()).length === 0, "no drift once confirmed");
 
+    // Many funding events in one range: after a full watcher pass the ledger matches the chain.
+    for (let i = 0; i < 60; i++)
+        await send(owner, usdc, usdcAbi, "mint", [acct, 1n]);
+    await mine(CONF);
+    await tick();
+    ok(
+        (await reconcile()).length === 0,
+        "60 funding events in one range: no drift",
+    );
+
     // ETH forced in without an event.
     await setEth(acct, 7n);
     await mine(CONF + 1);
@@ -246,6 +256,16 @@ try {
             d[0].token === lost.token &&
             d[0].diff === BigInt(lost.amount),
         "missing ledger row: drift equals the lost amount",
+    );
+
+    // The background loop reconciles after a successful pass and logs the drift.
+    const seen2: string[] = [];
+    startWatcher(db, pub, opts, 50, { error: (m) => seen2.push(String(m)) }, 1);
+    for (let i = 0; i < 100 && !seen2.length; i++)
+        await new Promise((r) => setTimeout(r, 50));
+    ok(
+        seen2.some((m) => m.includes("DRIFT") && m.includes(row.id)),
+        "startWatcher reconciles after a watcher pass and logs drift",
     );
 } finally {
     await drop();
