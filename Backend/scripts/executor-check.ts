@@ -3,14 +3,16 @@
 import { execFileSync, spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
     createPublicClient,
     createTestClient,
     createWalletClient,
+    decodeFunctionData,
     http,
     keccak256,
     parseEther,
+    recoverTypedDataAddress,
     toHex,
     type Abi,
     type Address,
@@ -21,6 +23,7 @@ import { foundry } from "viem/chains";
 import * as s from "../src/db/schema.js";
 import {
     executeOnce,
+    MAX_ATTEMPTS,
     submitQueued,
     tendRelayers,
     type ExecOpts,
@@ -90,6 +93,15 @@ try {
     const acctAbi = art("AgentAccount").abi;
     const U = usdc.toLowerCase();
     const mine = (n: number) => test.mine({ blocks: n });
+    // Next UTC midnight + `after` seconds. Start at 01:00 so a run near midnight cannot cross a window.
+    const nextDay = async (after = 10n) => {
+        const ts = (await pub.getBlock({ blockTag: "latest" })).timestamp;
+        await test.setNextBlockTimestamp({
+            timestamp: (ts / 86_400n + 1n) * 86_400n + after,
+        });
+        await mine(1);
+    };
+    await nextDay(3600n);
     const watch = () =>
         watchOnce(db, pub, {
             usdc,
@@ -125,8 +137,8 @@ try {
         functionName: "predict",
         args: [owner, agentId, 1n],
     })) as Address;
-    const setCap = (maxPerPayment: bigint) =>
-        send(acct, acctAbi, "setPolicies", [
+    const setCap = (maxPerPayment: bigint, account = acct) =>
+        send(account, acctAbi, "setPolicies", [
             [
                 {
                     token: usdc,
@@ -160,12 +172,12 @@ try {
     let k = 0;
     const windowIndex = async () =>
         (await pub.getBlock({ blockTag: "latest" })).timestamp / 86_400n;
-    const intake = async (amount = 1n) =>
+    const intake = async (amount = 1n, accountId = A, agentRow = agent.id) =>
         intakePayment(
             db,
             {
-                agentId: agent.id,
-                accountId: A,
+                agentId: agentRow,
+                accountId,
                 idempotencyKey: "k" + k++,
                 token: U,
                 recipient,
@@ -338,6 +350,25 @@ try {
         hash: t4.hashes.at(-1) as Hex,
     });
     ok(r4.status === "success", "dropped: resent and mined");
+
+    // 4b. A stalled chain: repeated bumps stop at 3x the current fee estimate.
+    const pc = await intake();
+    await submitQueued(db, pub, o, log);
+    for (let i = 0; i < 30; i++)
+        await tendRelayers(db, pub, { ...o, stuckMs: 0 }, log);
+    const est = await pub.estimateFeesPerGas();
+    const tc = await txOf(pc.id);
+    ok(
+        BigInt(tc.maxFeePerGas) <= 3n * est.maxFeePerGas &&
+            tc.hashes.length > 1,
+        "fee cap: bumped, then held at <= 3x the estimate",
+    );
+    await mine(1);
+    ok(
+        (await pub.getTransactionReceipt({ hash: tc.hashes.at(-1) as Hex }))
+            .status === "success",
+        "fee cap: last signed tx mined",
+    );
     await test.setAutomine(true);
     await confirm();
     ok(
@@ -430,6 +461,153 @@ try {
     );
     await confirm();
     ok((await row(stale.id)).state === "confirmed", "sweep: confirmed");
+
+    // 8. Deadline clamped to the reserved window (D5): claimed after midnight -> Expired -> failed, no Paid.
+    const p8 = await intake(5n);
+    await nextDay();
+    await submitQueued(db, pub, o, log);
+    await confirm();
+    ok(
+        (await row(p8.id)).state === "failed" &&
+            (await paidCount(p8.requestId)) === 0,
+        "deadline: claim after the window ends -> failed, no Paid",
+    );
+
+    // 9. An account with no valid session key: the claim fails and is retried with backoff.
+    const agentId2 = keccak256(toHex("agent-y"));
+    const [agent2] = await db
+        .insert(s.agents)
+        .values({ agentId: agentId2, name: "ay", owner: owner.toLowerCase() })
+        .returning();
+    await send(factory, factoryAbi, "deploy", [owner, agentId2, 1n]);
+    const acct2 = (await pub.readContract({
+        address: factory,
+        abi: factoryAbi,
+        functionName: "predict",
+        args: [owner, agentId2, 1n],
+    })) as Address;
+    await setCap(100n, acct2);
+    await send(acct2, acctAbi, "setRecipients", [
+        [{ token: usdc, recipient, allowed: true }],
+    ]);
+    await send(usdc, art("MockUSDC").abi, "mint", [acct2, 1_000n]);
+    await mine(CONF);
+    await watch();
+    const [acc2] = await db
+        .select()
+        .from(s.accounts)
+        .where(eq(s.accounts.address, acct2.toLowerCase()));
+    const reserved = async (accountId: string) => {
+        const [r] = await db
+            .select()
+            .from(s.reservations)
+            .where(
+                and(
+                    eq(s.reservations.accountId, accountId),
+                    eq(s.reservations.token, U),
+                    eq(s.reservations.windowIndex, await windowIndex()),
+                ),
+            );
+        return BigInt(r?.reserved ?? 0);
+    };
+    const res0 = await reserved(acc2.id);
+    const nonces = async () =>
+        JSON.stringify(
+            (await db.select().from(s.relayers)).map((r) => [
+                r.address,
+                r.nextNonce.toString(),
+            ]),
+        );
+    const nonces0 = await nonces();
+    const p9 = await intake(7n, acc2.id, agent2.id);
+    ok(
+        p9.state === "queued" && (await reserved(acc2.id)) === res0 + 7n,
+        "no key: queued and reserved",
+    );
+    await submitQueued(db, pub, o, log);
+    const job9 = async () =>
+        (
+            await db
+                .select()
+                .from(s.jobs)
+                .where(sql`${s.jobs.payload}->>'paymentId' = ${p9.id}`)
+        )[0];
+    const j9 = await job9();
+    ok(
+        j9.status === "pending" &&
+            j9.attempts === 1 &&
+            j9.runAt.getTime() > Date.now() &&
+            j9.lastError?.includes("no valid session key"),
+        "no key: job pending, attempts 1, retry in the future",
+    );
+    ok(
+        (await row(p9.id)).state === "queued" &&
+            !(await txOf(p9.id)) &&
+            (await nonces()) === nonces0,
+        "no key: request queued, no tx, no nonce used",
+    );
+    // Out of retries: queued -> failed, reservation released (D9).
+    await db
+        .update(s.jobs)
+        .set({ attempts: MAX_ATTEMPTS - 1, runAt: new Date(0) })
+        .where(eq(s.jobs.id, j9.id));
+    await submitQueued(db, pub, o, log);
+    const f9 = await row(p9.id);
+    ok(
+        f9.state === "failed" &&
+            f9.reason?.startsWith("submit failed:") &&
+            f9.windowIndex === null &&
+            (await job9()).status === "failed",
+        "retries exhausted: request failed, job failed",
+    );
+    ok(
+        (await reserved(acc2.id)) === res0,
+        "retries exhausted: reservation back to its value before intake",
+    );
+
+    // 10. Session key choice: an expiring, a revoked and a long-lived key; the long-lived one signs.
+    const now10 = (await pub.getBlock({ blockTag: "latest" })).timestamp;
+    const shortKey = await createKey(db, "session", PW);
+    await send(acct2, acctAbi, "addSessionKey", [shortKey, now10 + 60n]);
+    const revokedKey = await createKey(db, "session", PW);
+    await send(acct2, acctAbi, "addSessionKey", [revokedKey, 2n ** 40n]);
+    await send(acct2, acctAbi, "revokeSessionKey", [revokedKey]);
+    const longKey = await createKey(db, "session", PW);
+    await send(acct2, acctAbi, "addSessionKey", [longKey, 2n ** 39n]);
+    const p10 = await intake(7n, acc2.id, agent2.id);
+    await submitQueued(db, pub, o, log);
+    const call = decodeFunctionData({
+        abi: acctAbi,
+        data: (await txOf(p10.id)).data as Hex,
+    });
+    const [intent, sig] = call.args as [never, Hex];
+    const signer = await recoverTypedDataAddress({
+        domain: {
+            name: "AgentAccount",
+            version: "1",
+            chainId: foundry.id,
+            verifyingContract: acct2,
+        },
+        types: {
+            PaymentIntent: [
+                { name: "account", type: "address" },
+                { name: "token", type: "address" },
+                { name: "recipient", type: "address" },
+                { name: "amount", type: "uint256" },
+                { name: "requestId", type: "bytes32" },
+                { name: "deadline", type: "uint256" },
+            ],
+        },
+        primaryType: "PaymentIntent",
+        message: intent,
+        signature: sig,
+    });
+    ok(
+        signer.toLowerCase() === longKey,
+        "session key: the valid long-lived key signs",
+    );
+    await confirm();
+    ok((await row(p10.id)).state === "confirmed", "session key: confirmed");
 } finally {
     await drop();
     anvil.kill();

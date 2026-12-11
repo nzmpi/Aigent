@@ -19,6 +19,7 @@ import {
 } from "../db/schema.js";
 import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
+import { failPayment, withPayment } from "./watcher.js";
 
 const ABI = parseAbi([
     "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
@@ -39,7 +40,7 @@ const INTENT_TYPES = {
 // shortcut: an ETH payment to a recipient contract with a heavy receive() can run out of gas; estimate then.
 const PAY_GAS = 300_000n;
 const SELF_GAS = 21_000n;
-const MAX_ATTEMPTS = 10;
+export const MAX_ATTEMPTS = 10;
 // A cached account -> session key choice is re-read from chain after this, so a revoked key drops out.
 const SESSION_RECHECK_MS = 60_000;
 
@@ -187,12 +188,30 @@ async function claimOne(
                     })
                     .where(eq(jobs.id, job!.id));
             const paymentId = (job.payload as { paymentId: string }).paymentId;
+            // Unlocked read: account address, token and windowIndex of a queued request never change.
             const [ref] = await tx
-                .select({ accountId: paymentRequests.accountId })
+                .select({
+                    accountId: paymentRequests.accountId,
+                    address: accounts.address,
+                    windowIndex: paymentRequests.windowIndex,
+                })
                 .from(paymentRequests)
+                .innerJoin(accounts, eq(accounts.id, paymentRequests.accountId))
                 .where(eq(paymentRequests.id, paymentId));
-            const [acct] = await tx
-                .select({ address: accounts.address })
+            // Never past the reserved window (D5): a late tx reverts with Expired instead of counting in the next one.
+            const ttlEnd = now + BigInt(o.intentTtlSeconds);
+            const windowEnd = ((ref.windowIndex ?? 0n) + 1n) * 86_400n - 1n;
+            const deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
+            // Before the locks: this may read chain and decrypt a key.
+            const session = await sessionKey(
+                db,
+                client,
+                ref.address,
+                deadline,
+                o.pw,
+            );
+            await tx
+                .select({ id: accounts.id })
                 .from(accounts)
                 .where(eq(accounts.id, ref.accountId))
                 .for("no key update");
@@ -205,14 +224,7 @@ async function claimOne(
                 await done();
                 return "done";
             }
-            const deadline = now + BigInt(o.intentTtlSeconds);
-            const session = await sessionKey(
-                db,
-                client,
-                acct.address,
-                deadline,
-                o.pw,
-            );
+            const acct = { address: ref.address };
             const [rel] = await tx
                 .select()
                 .from(relayers)
@@ -278,18 +290,41 @@ async function claimOne(
         });
     } catch (e) {
         if (!job) throw e;
-        // The claim rolled back: retry the job later with backoff. The request stays queued.
-        const attempts = job.attempts + 1;
-        await db
-            .update(jobs)
-            .set({
-                attempts,
-                status: attempts >= MAX_ATTEMPTS ? "failed" : "pending",
-                runAt: sql`now() + make_interval(secs => ${Math.min(2 ** attempts, 300)})`,
-                lastError: String(e),
-                updatedAt: sql`now()`,
-            })
-            .where(eq(jobs.id, job.id));
+        // The claim rolled back, nothing was sent: retry the job later with backoff. Out of retries:
+        // the request goes queued -> failed with its reservation released (D9), in the same transaction.
+        const j = job;
+        const attempts = j.attempts + 1;
+        const last = attempts >= MAX_ATTEMPTS;
+        const updateJob = (tx: Database) =>
+            tx
+                .update(jobs)
+                .set({
+                    attempts,
+                    status: last ? "failed" : "pending",
+                    runAt: sql`now() + make_interval(secs => ${Math.min(2 ** attempts, 300)})`,
+                    lastError: String(e),
+                    updatedAt: sql`now()`,
+                })
+                .where(eq(jobs.id, j.id));
+        const paymentId = (j.payload as { paymentId: string }).paymentId;
+        const [ref] = last
+            ? await db
+                  .select()
+                  .from(paymentRequests)
+                  .where(eq(paymentRequests.id, paymentId))
+            : [];
+        if (ref)
+            await withPayment(
+                db,
+                ref.accountId,
+                ref.requestId,
+                async (tx, p) => {
+                    if (p?.state === "queued")
+                        await failPayment(tx, p, `submit failed: ${e}`);
+                    await updateJob(tx);
+                },
+            );
+        else await updateJob(db);
         throw e;
     }
 }
@@ -328,6 +363,8 @@ export async function submitQueued(
 // +10% rounded up (at least +1 wei): the replacement minimum of geth-style mempools.
 const bump = (x: bigint) => x + ((x + 9n) / 10n || 1n);
 const max = (a: bigint, b: bigint) => (a > b ? a : b);
+// Bumps stop at this multiple of the current fee estimate, so a stalled chain cannot run fees up without bound.
+const FEE_CAP = 3n;
 
 /**
  * Per relayer, under its row lock (SKIP LOCKED): for every nonce from the chain's mined nonce up to
@@ -414,18 +451,27 @@ export async function tendRelayers(
                     );
                 const oldMax = BigInt(r.maxFeePerGas);
                 const oldTip = BigInt(r.maxPriorityFeePerGas);
-                // Dropped: resend at no less than before. Stuck in the mempool: replace with a >= 10% bump.
-                const t = {
-                    ...r,
-                    maxFeePerGas: max(
-                        known ? bump(oldMax) : oldMax,
-                        cur.maxFeePerGas,
-                    ),
-                    maxPriorityFeePerGas: max(
-                        known ? bump(oldTip) : oldTip,
-                        cur.maxPriorityFeePerGas,
-                    ),
-                };
+                // Dropped: resend at no less than before. Stuck in the mempool: replace with a >= 10% bump,
+                // unless that passes FEE_CAP x the current estimate: then rebroadcast unchanged (same hash).
+                const capped =
+                    known && bump(oldMax) > FEE_CAP * cur.maxFeePerGas;
+                const t = capped
+                    ? {
+                          ...r,
+                          maxFeePerGas: oldMax,
+                          maxPriorityFeePerGas: oldTip,
+                      }
+                    : {
+                          ...r,
+                          maxFeePerGas: max(
+                              known ? bump(oldMax) : oldMax,
+                              cur.maxFeePerGas,
+                          ),
+                          maxPriorityFeePerGas: max(
+                              known ? bump(oldTip) : oldTip,
+                              cur.maxPriorityFeePerGas,
+                          ),
+                      };
                 const { raw, hash } = await signTx(signer, o.chainId, t);
                 await tx
                     .update(relayerTxs)

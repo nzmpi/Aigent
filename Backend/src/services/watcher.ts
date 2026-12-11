@@ -60,7 +60,7 @@ export interface WatchOpts {
 type Payment = typeof paymentRequests.$inferSelect;
 
 // One transition = one DB transaction. Lock order as intake: account row, then request row.
-const withPayment = (
+export const withPayment = (
     db: Database,
     accountId: string,
     requestId: string,
@@ -462,29 +462,34 @@ async function failReverted(
                 );
             if (!ours) continue;
             await withPayment(db, accountId, ours.requestId, async (tx, p) => {
-                if (p?.state !== "submitted") return;
-                if (p.windowIndex !== null)
-                    await tx
-                        .update(reservations)
-                        .set({
-                            reserved: sql`${reservations.reserved} - ${p.amount}`,
-                            updatedAt: sql`now()`,
-                        })
-                        .where(
-                            and(
-                                eq(reservations.accountId, accountId),
-                                eq(reservations.token, p.token),
-                                eq(reservations.windowIndex, p.windowIndex),
-                            ),
-                        );
-                await setPayment(tx, p.id, {
-                    state: "failed",
-                    reason: `reverted onchain: ${r.transactionHash}`,
-                    windowIndex: null,
-                });
+                if (p?.state === "submitted")
+                    await failPayment(
+                        tx,
+                        p,
+                        `reverted onchain: ${r.transactionHash}`,
+                    );
             });
         }
     }
+}
+
+// -> failed, reservation released (D9). Call under withPayment's locks.
+export async function failPayment(tx: Database, p: Payment, reason: string) {
+    if (p.windowIndex !== null)
+        await tx
+            .update(reservations)
+            .set({
+                reserved: sql`${reservations.reserved} - ${p.amount}`,
+                updatedAt: sql`now()`,
+            })
+            .where(
+                and(
+                    eq(reservations.accountId, p.accountId),
+                    eq(reservations.token, p.token),
+                    eq(reservations.windowIndex, p.windowIndex),
+                ),
+            );
+    await setPayment(tx, p.id, { state: "failed", reason, windowIndex: null });
 }
 
 // Background loop, one pass at a time.
