@@ -50,13 +50,11 @@ async function encrypt(pk: Hex, kind: KeyKind, address: string, pw: string) {
 
 async function store(db: Database, kind: KeyKind, pk: Hex, pw?: string) {
     const address = privateKeyToAccount(pk).address.toLowerCase();
-    await db
-        .insert(keyStore)
-        .values({
-            kind,
-            address,
-            ...(await encrypt(pk, kind, address, password(pw))),
-        });
+    await db.insert(keyStore).values({
+        kind,
+        address,
+        ...(await encrypt(pk, kind, address, password(pw))),
+    });
     return address;
 }
 
