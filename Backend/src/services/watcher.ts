@@ -1,7 +1,10 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import {
+    ContractFunctionZeroDataError,
     decodeFunctionData,
+    erc20Abi,
     parseAbi,
+    type Address,
     type GetLogsReturnType,
     type PublicClient,
 } from "viem";
@@ -27,13 +30,25 @@ const EVENTS = parseAbi([
     "event Withdrawn(address indexed token, address indexed to, uint256 amount)",
 ]);
 const PAID = EVENTS.filter((e) => e.name === "Paid");
+const CREATED = EVENTS.find((e) => e.name === "AccountCreated")!;
+const TRANSFER = EVENTS.find((e) => e.name === "Transfer")!;
 const PAY_FNS = parseAbi([
     "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
     "function pay(PaymentIntent intent, bytes sessionSig)",
     "function payWithApproval(PaymentIntent intent, bytes ownerSig)",
 ]);
+const USED = parseAbi(["function used(bytes32 requestId) view returns (bool)"]);
 const ETH = "0x0000000000000000000000000000000000000000";
 const CURSOR = "watcher";
+
+interface Ctx {
+    db: Database;
+    client: PublicClient;
+    known: Map<string, string>; // account address -> accounts.id
+    born: Map<string, bigint>; // account address -> deploy block, when the watcher saw it
+    usdc: string;
+    factory: string;
+}
 
 export interface WatchOpts {
     usdc: string;
@@ -101,22 +116,34 @@ export async function watchOnce(
         .where(eq(chainCursors.name, CURSOR));
     const cursor = cur ? cur.block : o.fromBlock - 1n;
 
-    const known = new Map(
-        (
-            await db
-                .select({ id: accounts.id, address: accounts.address })
-                .from(accounts)
-        ).map((a) => [a.address, a.id]),
+    const rows = await db
+        .select({
+            id: accounts.id,
+            address: accounts.address,
+            deployBlock: accounts.deployBlock,
+        })
+        .from(accounts);
+    const known = new Map(rows.map((a) => [a.address, a.id]));
+    const born = new Map(
+        rows.flatMap((a) =>
+            a.deployBlock === null ? [] : [[a.address, a.deployBlock] as const],
+        ),
     );
 
+    const c: Ctx = { db, client, known, born, usdc, factory };
+    if (cursor >= o.fromBlock) await backfill(c, o.fromBlock, cursor);
+
     if (safe > cursor) {
-        // shortcut: one getLogs for the whole range, fine on anvil; chunk it for a long catch-up on a real RPC.
+        // shortcut: one getLogs over the whole range and with no address filter: every matching event of every
+        // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then chunk the
+        // range and split it: Transfer with address usdc + args.to = known accounts, AccountCreated with address
+        // factory, account events with address = known accounts.
         const logs = await client.getLogs({
             events: EVENTS,
             fromBlock: cursor + 1n,
             toBlock: safe,
         });
-        for (const l of logs) await applyFinal(db, l, known, usdc, factory);
+        for (const l of logs) await applyFinal(c, l);
         await failReverted(db, client, known, cursor + 1n, safe);
         await db
             .insert(chainCursors)
@@ -163,13 +190,83 @@ export async function watchOnce(
 
 type EventLog = GetLogsReturnType<undefined, typeof EVENTS>[number];
 
-async function applyFinal(
-    db: Database,
+// An agent row added after its AccountCreated was passed: mirror its accounts now and replay their events.
+// shortcut: re-reads [fromBlock, cursor] each pass while some agent has no account; fine on anvil.
+async function backfill(c: Ctx, fromBlock: bigint, cursor: bigint) {
+    const lonely = await c.db
+        .select({ agentId: agents.agentId })
+        .from(agents)
+        .leftJoin(accounts, eq(accounts.agentId, agents.id))
+        .where(isNull(accounts.id));
+    if (!lonely.length) return;
+    const created = (await c.client.getLogs({
+        address: c.factory as Address,
+        event: CREATED,
+        args: { agentId: lonely.map((a) => a.agentId as `0x${string}`) },
+        fromBlock,
+        toBlock: cursor,
+    })) as EventLog[];
+    if (!created.length) return;
+    for (const l of created) await applyFinal(c, l);
+    // The new accounts' events plus USDC Transfers; the rest is already applied and replays as a no-op.
+    const logs = await c.client.getLogs({
+        address: [
+            ...created.map((l) => (l.args as { account: Address }).account),
+            c.usdc as Address,
+        ],
+        events: EVENTS,
+        fromBlock: created[0].blockNumber!,
+        toBlock: cursor,
+    });
+    for (const l of logs) await applyFinal(c, l);
+}
+
+// CREATE2 (D15): funds can reach the address before deploy, with no event we track. Book the balance
+// before the deploy block, plus USDC Transfers earlier in that block (the address was unknown then).
+async function bookPreDeploy(
+    c: Ctx,
     l: EventLog,
-    known: Map<string, string>,
-    usdc: string,
-    factory: string,
+    accountId: string,
+    account: Address,
 ) {
+    const key = `${l.transactionHash!.toLowerCase()}:${l.logIndex}`;
+    const blockNumber = l.blockNumber! - 1n;
+    const usdcBal = await c.client
+        .readContract({
+            address: c.usdc as Address,
+            abi: erc20Abi,
+            functionName: "balanceOf",
+            args: [account],
+            blockNumber,
+        })
+        .catch((e) => {
+            if (e instanceof ContractFunctionZeroDataError) return 0n; // USDC not deployed yet
+            throw e;
+        });
+    const ethBal = await c.client.getBalance({ address: account, blockNumber });
+    const fund = (sourceKey: string, token: string, amount: bigint) =>
+        postFunding(c.db, { sourceKey, accountId, token, amount });
+    await fund(key + ":usdc", c.usdc, usdcBal);
+    await fund(key + ":eth", ETH, ethBal);
+    // shortcut: ETH sent to the address earlier in the deploy block emits nothing and is not booked; reconciliation shows it.
+    const early = await c.client.getLogs({
+        address: c.usdc as Address,
+        event: TRANSFER,
+        args: { to: account },
+        fromBlock: l.blockNumber!,
+        toBlock: l.blockNumber!,
+    });
+    for (const t of early)
+        if (t.logIndex! < l.logIndex! && t.args.value !== undefined)
+            await fund(
+                `${t.transactionHash!.toLowerCase()}:${t.logIndex}`,
+                c.usdc,
+                t.args.value,
+            );
+}
+
+async function applyFinal(c: Ctx, l: EventLog) {
+    const { db, known, usdc, factory } = c;
     const addr = l.address.toLowerCase();
     const sourceKey = `${l.transactionHash!.toLowerCase()}:${l.logIndex}`;
     const lc = (a: string) => a.toLowerCase();
@@ -190,15 +287,26 @@ async function applyFinal(
                 owner: lc(a.owner),
                 nonce: a.nonce.toString(),
                 address: lc(a.account),
+                deployBlock: l.blockNumber,
             })
-            .onConflictDoNothing()
-            .returning({ id: accounts.id, address: accounts.address });
-        if (row) known.set(row.address, row.id);
+            .onConflictDoUpdate({
+                target: accounts.address,
+                set: {
+                    deployBlock: sql`coalesce(${accounts.deployBlock}, excluded.deploy_block)`,
+                },
+            })
+            .returning({ id: accounts.id, deployBlock: accounts.deployBlock });
+        known.set(lc(a.account), row.id);
+        c.born.set(lc(a.account), row.deployBlock!);
+        await bookPreDeploy(c, l, row.id, a.account);
         return;
     }
 
     if (l.eventName === "Transfer") {
         const to = l.args.to && known.get(lc(l.args.to));
+        // Before the deploy block: already in the AccountCreated balance snapshot.
+        const at = l.args.to && c.born.get(lc(l.args.to));
+        if (at !== undefined && l.blockNumber! < at) return;
         // Outflows are Paid / Withdrawn: counting their Transfer too would double-post.
         if (addr === usdc && to && l.args.value !== undefined)
             await postFunding(db, {
@@ -273,11 +381,18 @@ async function applyFinal(
         case "Paid": {
             const a = l.args as Required<typeof l.args>;
             await withPayment(db, accountId, lc(a.requestId), async (tx, p) => {
-                // Not ours (e.g. a session key used outside the backend): reconciliation reports the drift.
-                if (!p)
-                    return console.error(
+                // Not ours (e.g. a session key used outside the backend): still booked, the chain moved the funds.
+                if (!p) {
+                    console.error(
                         `watcher: Paid ${sourceKey} matches no payment request`,
                     );
+                    return postPayment(tx, {
+                        sourceKey,
+                        accountId,
+                        token: lc(a.token),
+                        amount: a.amount,
+                    });
+                }
                 if (p.state === "submitted" || p.state === "included")
                     await setPayment(tx, p.id, { state: "confirmed" });
                 else if (p.state !== "confirmed")
@@ -326,6 +441,16 @@ async function failReverted(
             } catch {
                 continue; // an owner call or junk, not a payment
             }
+            // pay/payWithApproval are permissionless (D19): a stranger's reverted call with our requestId
+            // proves nothing about our tx. shortcut: used() misses our tx still pending in the mempool;
+            // when the executor stores the payment's tx hash, fail only on a revert of that hash.
+            const used = await client.readContract({
+                address: r.to as Address,
+                abi: USED,
+                functionName: "used",
+                args: [requestId as `0x${string}`],
+            });
+            if (used) continue;
             await withPayment(db, accountId, requestId, async (tx, p) => {
                 if (p?.state !== "submitted") return;
                 if (p.windowIndex !== null)

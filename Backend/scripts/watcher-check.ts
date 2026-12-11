@@ -104,17 +104,28 @@ try {
         .insert(s.agents)
         .values({ agentId, name: "a1" })
         .returning();
-    await send(owner, factory, art("AgentAccountFactory").abi, "deploy", [
-        owner,
-        agentId,
-        1n,
-    ]);
-    const acct = (await pub.readContract({
-        address: factory,
-        abi: art("AgentAccountFactory").abi,
-        functionName: "predict",
-        args: [owner, agentId, 1n],
-    })) as Address;
+    const predict = async (id: Hex) =>
+        (await pub.readContract({
+            address: factory,
+            abi: art("AgentAccountFactory").abi,
+            functionName: "predict",
+            args: [owner, id, 1n],
+        })) as Address;
+    const deployAccount = (id: Hex) =>
+        send(owner, factory, art("AgentAccountFactory").abi, "deploy", [
+            owner,
+            id,
+            1n,
+        ]);
+    const sendEth = async (to: Address, value: bigint) =>
+        pub.waitForTransactionReceipt({
+            hash: await W.sendTransaction({ to, value }),
+        });
+    const acct = await predict(agentId);
+    // CREATE2: funded before deploy, with no event the watcher tracks.
+    await send(owner, usdc, usdcAbi, "mint", [acct, 200n]);
+    await sendEth(acct, 9n);
+    await deployAccount(agentId);
     await tick();
     ok(
         (await db.select().from(s.accounts)).length === 0,
@@ -169,10 +180,8 @@ try {
         [{ token: ETH, recipient, allowed: false }],
     ]);
     await send(owner, acct, acctAbi, "addSessionKey", [sk.address, 2n ** 40n]);
-    await send(owner, usdc, usdcAbi, "mint", [acct, 5000n]);
-    await pub.waitForTransactionReceipt({
-        hash: await W.sendTransaction({ to: acct, value: 70n }),
-    });
+    await send(owner, usdc, usdcAbi, "mint", [acct, 4800n]);
+    await sendEth(acct, 61n);
     await mine(CONF);
     await tick();
 
@@ -200,31 +209,40 @@ try {
     );
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === 5000n,
-        "USDC Transfer in posted as funding",
+        "pre-deploy USDC + Transfer in posted as funding",
     );
-    ok((await accountBalance(db, A, ETH)) === 70n, "ETH Received posted");
+    ok(
+        (await accountBalance(db, A, ETH)) === 70n,
+        "pre-deploy ETH + Received posted",
+    );
 
     // Payments: a submitted row with a reservation, then pay() on chain.
     const window = 1n;
     let n = 0;
-    const payment = async (amount: bigint) => {
+    // row: false = a Paid the backend never requested. foreignFirst: a stranger's reverting call with our requestId lands first.
+    const payment = async (
+        amount: bigint,
+        { row = true, foreignFirst = false } = {},
+    ) => {
         const requestId = keccak256(toHex("req-" + n++));
-        const [p] = await db
-            .insert(s.paymentRequests)
-            .values({
-                agentId: agent.id,
-                accountId: A,
-                idempotencyKey: requestId,
-                requestHash: "h",
-                requestId,
-                token: usdc.toLowerCase(),
-                recipient: recipient.toLowerCase(),
-                amount: amount.toString(),
-                purpose: "p",
-                state: "submitted",
-                windowIndex: window,
-            })
-            .returning();
+        const [p] = !row
+            ? [{ id: "" }]
+            : await db
+                  .insert(s.paymentRequests)
+                  .values({
+                      agentId: agent.id,
+                      accountId: A,
+                      idempotencyKey: requestId,
+                      requestHash: "h",
+                      requestId,
+                      token: usdc.toLowerCase(),
+                      recipient: recipient.toLowerCase(),
+                      amount: amount.toString(),
+                      purpose: "p",
+                      state: "submitted",
+                      windowIndex: window,
+                  })
+                  .returning();
         await db
             .insert(s.reservations)
             .values({
@@ -249,27 +267,41 @@ try {
             requestId,
             deadline: 2n ** 40n,
         };
-        const sig = await sk.signTypedData({
-            domain: {
-                name: "AgentAccount",
-                version: "1",
-                chainId: foundry.id,
-                verifyingContract: acct,
-            },
-            types: {
-                PaymentIntent: [
-                    { name: "account", type: "address" },
-                    { name: "token", type: "address" },
-                    { name: "recipient", type: "address" },
-                    { name: "amount", type: "uint256" },
-                    { name: "requestId", type: "bytes32" },
-                    { name: "deadline", type: "uint256" },
-                ],
-            },
-            primaryType: "PaymentIntent",
-            message: intent,
-        });
+        const sign = (key: typeof sk) =>
+            key.signTypedData({
+                domain: {
+                    name: "AgentAccount",
+                    version: "1",
+                    chainId: foundry.id,
+                    verifyingContract: acct,
+                },
+                types: {
+                    PaymentIntent: [
+                        { name: "account", type: "address" },
+                        { name: "token", type: "address" },
+                        { name: "recipient", type: "address" },
+                        { name: "amount", type: "uint256" },
+                        { name: "requestId", type: "bytes32" },
+                        { name: "deadline", type: "uint256" },
+                    ],
+                },
+                primaryType: "PaymentIntent",
+                message: intent,
+            });
         // Fixed gas: no estimate, so a reverting call is still mined.
+        if (foreignFirst) {
+            const bad = privateKeyToAccount(generatePrivateKey());
+            const r = await send(
+                owner,
+                acct,
+                acctAbi,
+                "pay",
+                [intent, await sign(bad)],
+                500_000n,
+            );
+            ok(r.status === "reverted", "foreign call reverted");
+        }
+        const sig = await sign(sk);
         const receipt = await send(
             relayer,
             acct,
@@ -370,6 +402,36 @@ try {
         );
     ok(res.reserved === "0", "reservation released");
 
+    // A stranger's reverted call with our requestId must not fail our payment.
+    const p4 = await payment(20n, { foreignFirst: true });
+    await mine(CONF);
+    await tick();
+    ok(
+        (await state(p4.id)).state === "confirmed",
+        "foreign revert ignored, payment confirmed",
+    );
+
+    // A Paid with no payment request is still booked, under its log key.
+    const p5 = await payment(15n, { row: false });
+    await mine(CONF);
+    await tick();
+    const paidLog = p5.receipt.logs.find(
+        (l) => l.address.toLowerCase() === acct.toLowerCase(),
+    )!;
+    const [orphan] = await db
+        .select()
+        .from(s.ledgerTransactions)
+        .where(
+            eq(
+                s.ledgerTransactions.sourceKey,
+                `${p5.receipt.transactionHash.toLowerCase()}:${paidLog.logIndex}`,
+            ),
+        );
+    ok(
+        orphan?.type === "payment" && orphan.referenceId === null,
+        "unmatched Paid posted with log sourceKey",
+    );
+
     // Withdrawals, USDC and ETH.
     await send(owner, acct, acctAbi, "withdraw", [usdc, owner, 60n]);
     await send(owner, acct, acctAbi, "withdraw", [ETH, owner, 5n]);
@@ -383,7 +445,7 @@ try {
     });
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === chainUsdc &&
-            chainUsdc === 4900n,
+            chainUsdc === 4865n,
         "USDC ledger = balanceOf after withdrawal",
     );
     ok(
@@ -392,13 +454,60 @@ try {
         "ETH ledger = eth_getBalance after withdrawal",
     );
 
+    // Agent row added after its account was deployed, funded and configured.
+    const agentId2 = keccak256(toHex("agent-2"));
+    const acct2 = await predict(agentId2);
+    await send(owner, usdc, usdcAbi, "mint", [acct2, 300n]);
+    await deployAccount(agentId2);
+    await send(owner, acct2, acctAbi, "setPolicies", [
+        [
+            {
+                token: usdc,
+                policy: { allowed: true, maxPerPayment: 7n, maxPerWindow: 8n },
+            },
+        ],
+    ]);
+    await send(owner, usdc, usdcAbi, "mint", [acct2, 50n]);
+    await sendEth(acct2, 4n);
+    await mine(CONF);
+    await tick();
+    const [agent2] = await db
+        .insert(s.agents)
+        .values({ agentId: agentId2, name: "a2" })
+        .returning();
+    await tick();
+    const [acc2] = await db
+        .select()
+        .from(s.accounts)
+        .where(eq(s.accounts.agentId, agent2.id));
+    ok(acc2?.address === acct2.toLowerCase(), "late agent: account mirrored");
+    ok(
+        (await accountBalance(db, acc2.id, usdc.toLowerCase())) === 350n &&
+            (await accountBalance(db, acc2.id, ETH)) === 4n,
+        "late agent: pre-deploy and later funding booked once",
+    );
+    const [pol2] = await db
+        .select()
+        .from(s.accountPolicies)
+        .where(eq(s.accountPolicies.accountId, acc2.id));
+    ok(pol2?.maxPerWindow === "8", "late agent: policy replayed");
+
     // Replay from block 0: nothing posts twice, mirror unchanged.
     const before = await ledgerRows();
+    const keysBefore = new Set(
+        (await db.select().from(s.ledgerTransactions)).map((t) => t.sourceKey),
+    );
     await db.delete(s.chainCursors);
     await tick();
+    console.log(
+        (await db.select().from(s.ledgerTransactions))
+            .filter((t) => !keysBefore.has(t.sourceKey))
+            .map((t) => [t.type, t.sourceKey, t.createdAt]),
+    );
     ok((await ledgerRows()) === before, "replay posts nothing");
     ok(
-        (await accountBalance(db, A, usdc.toLowerCase())) === 4900n,
+        (await accountBalance(db, A, usdc.toLowerCase())) === 4865n &&
+            (await accountBalance(db, acc2.id, usdc.toLowerCase())) === 350n,
         "balance unchanged by replay",
     );
     const [pu2] = await db

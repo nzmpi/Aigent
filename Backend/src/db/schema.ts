@@ -43,6 +43,8 @@ export const accounts = pgTable(
         owner: text("owner").notNull(),
         nonce: bigAmount("nonce").notNull(),
         address: text("address").notNull().unique(),
+        // Block of AccountCreated, set by the watcher. Funds sent before it are booked as one snapshot.
+        deployBlock: bigint("deploy_block", { mode: "bigint" }),
         createdAt: createdAt(),
     },
     (t) => [
