@@ -1,4 +1,25 @@
 import { buildApp } from "./app.js";
 import { config } from "./config.js";
 
-await buildApp().listen({ port: config.PORT, host: config.HOST });
+const app = buildApp();
+await app.listen({ port: config.PORT, host: config.HOST });
+
+if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {
+    const [{ db }, { getClient }, { startWatcher }] = await Promise.all([
+        import("./db/index.js"),
+        import("./chain/client.js"),
+        import("./services/watcher.js"),
+    ]);
+    startWatcher(
+        db,
+        getClient(),
+        {
+            usdc: config.USDC_ADDRESS,
+            factory: config.FACTORY_ADDRESS,
+            confirmations: config.CONFIRMATIONS,
+            fromBlock: config.WATCH_FROM_BLOCK,
+        },
+        config.WATCH_INTERVAL_MS,
+        app.log,
+    );
+}

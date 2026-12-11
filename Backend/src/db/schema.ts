@@ -187,6 +187,13 @@ export const ledgerEntries = pgTable(
     ],
 );
 
+// Last block a chain follower has fully applied (the watcher: last confirmed block).
+export const chainCursors = pgTable("chain_cursors", {
+    name: text("name").primaryKey(),
+    block: bigint("block", { mode: "bigint" }).notNull(),
+    updatedAt: updatedAt(),
+});
+
 /* Work queues. Workers claim rows with FOR UPDATE SKIP LOCKED. */
 
 export const jobs = pgTable(
