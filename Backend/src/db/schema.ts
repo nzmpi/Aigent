@@ -29,6 +29,8 @@ export const agents = pgTable("agents", {
     // bytes32 used in the factory salt (D15) and in requestId (D2).
     agentId: text("agent_id").notNull().unique(),
     name: text("name").notNull(),
+    // The only owner whose AccountCreated the watcher records for this agent. Null = none recorded.
+    owner: text("owner"),
     createdAt: createdAt(),
 });
 
@@ -43,6 +45,8 @@ export const accounts = pgTable(
         owner: text("owner").notNull(),
         nonce: bigAmount("nonce").notNull(),
         address: text("address").notNull().unique(),
+        // Block of AccountCreated, set by the watcher. Funds sent before it are booked as one snapshot.
+        deployBlock: bigint("deploy_block", { mode: "bigint" }),
         createdAt: createdAt(),
     },
     (t) => [
@@ -186,6 +190,13 @@ export const ledgerEntries = pgTable(
         check("ledger_amount_pos", sql`${t.amount} > 0`),
     ],
 );
+
+// Last block a chain follower has fully applied (the watcher: last confirmed block).
+export const chainCursors = pgTable("chain_cursors", {
+    name: text("name").primaryKey(),
+    block: bigint("block", { mode: "bigint" }).notNull(),
+    updatedAt: updatedAt(),
+});
 
 /* Key store (D10). Private keys AES-256-GCM encrypted; never plaintext. */
 

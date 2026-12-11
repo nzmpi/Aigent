@@ -33,6 +33,12 @@ jobs:
       DATABASE_URL: postgres://aigent:aigent@127.0.0.1:5432/aigent
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      # watcher-check runs anvil and builds the contracts with forge.
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.5.1
       - uses: actions/setup-node@v4
         with:
           node-version: 22

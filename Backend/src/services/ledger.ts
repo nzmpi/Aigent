@@ -110,12 +110,18 @@ const move = (
 export const postFunding = (tx: Database, m: Move) =>
     move(tx, "funding", m, true, "external");
 
-// Payment: account -> recipient. Reference is the payment request.
-export const postPayment = (tx: Database, m: Move & { paymentId: string }) =>
-    move(tx, "payment", m, false, "external", {
-        referenceType: "payment_request",
-        referenceId: m.paymentId,
-    });
+// Payment: account -> recipient. Reference is the payment request; none for a Paid we did not request.
+export const postPayment = (tx: Database, m: Move & { paymentId?: string }) =>
+    move(
+        tx,
+        "payment",
+        m,
+        false,
+        "external",
+        m.paymentId
+            ? { referenceType: "payment_request", referenceId: m.paymentId }
+            : undefined,
+    );
 
 export const postWithdrawal = (tx: Database, m: Move) =>
     move(tx, "withdrawal", m, false, "external");
@@ -123,12 +129,18 @@ export const postWithdrawal = (tx: Database, m: Move) =>
 // Hot-wallet top-up (D6): a pay() from the account to the agent's hot wallet. sourceKey: "payment:<id>", same as postPayment.
 export const postHotWalletTopUp = (
     tx: Database,
-    m: Move & { paymentId: string },
+    m: Move & { paymentId?: string },
 ) =>
-    move(tx, "hot_wallet_topup", m, false, "hot_wallet", {
-        referenceType: "payment_request",
-        referenceId: m.paymentId,
-    });
+    move(
+        tx,
+        "hot_wallet_topup",
+        m,
+        false,
+        "hot_wallet",
+        m.paymentId
+            ? { referenceType: "payment_request", referenceId: m.paymentId }
+            : undefined,
+    );
 
 // Balance is always a sum of entries, never a stored counter.
 export async function accountBalance(

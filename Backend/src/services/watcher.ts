@@ -1,0 +1,520 @@
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import {
+    ContractFunctionZeroDataError,
+    decodeFunctionData,
+    erc20Abi,
+    parseAbi,
+    type Address,
+    type GetLogsReturnType,
+    type PublicClient,
+} from "viem";
+import {
+    accountPolicies,
+    accountRecipients,
+    accounts,
+    agents,
+    chainCursors,
+    keyStore,
+    paymentRequests,
+    reservations,
+} from "../db/schema.js";
+import type { Database } from "./intake.js";
+import {
+    postFunding,
+    postHotWalletTopUp,
+    postPayment,
+    postWithdrawal,
+} from "./ledger.js";
+
+const EVENTS = parseAbi([
+    "event AccountCreated(address indexed owner, bytes32 indexed agentId, uint256 nonce, address account)",
+    "event Transfer(address indexed from, address indexed to, uint256 value)",
+    "event Paid(bytes32 indexed requestId, address indexed token, address indexed recipient, uint256 amount, bool approved)",
+    "event PolicySet(address indexed token, bool allowed, uint128 maxPerPayment, uint128 maxPerWindow)",
+    "event RecipientSet(address indexed token, address indexed recipient, bool allowed)",
+    "event Received(address indexed from, uint256 amount)",
+    "event Withdrawn(address indexed token, address indexed to, uint256 amount)",
+]);
+const PAID = EVENTS.filter((e) => e.name === "Paid");
+const CREATED = EVENTS.find((e) => e.name === "AccountCreated")!;
+const TRANSFER = EVENTS.find((e) => e.name === "Transfer")!;
+const PAY_FNS = parseAbi([
+    "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
+    "function pay(PaymentIntent intent, bytes sessionSig)",
+    "function payWithApproval(PaymentIntent intent, bytes ownerSig)",
+]);
+const USED = parseAbi(["function used(bytes32 requestId) view returns (bool)"]);
+const ETH = "0x0000000000000000000000000000000000000000";
+const CURSOR = "watcher";
+
+interface Ctx {
+    db: Database;
+    client: PublicClient;
+    known: Map<string, string>; // account address -> accounts.id
+    born: Map<string, bigint>; // account address -> deploy block, when the watcher saw it
+    usdc: string;
+    factory: string;
+}
+
+export interface WatchOpts {
+    usdc: string;
+    factory: string;
+    confirmations: number;
+    fromBlock: bigint; // first block when no cursor is stored
+}
+
+type Payment = typeof paymentRequests.$inferSelect;
+
+// One transition = one DB transaction. Lock order as intake: account row, then request row.
+const withPayment = (
+    db: Database,
+    accountId: string,
+    requestId: string,
+    fn: (tx: Database, p: Payment | undefined) => Promise<unknown>,
+) =>
+    db.transaction(async (tx) => {
+        await tx
+            .select({ id: accounts.id })
+            .from(accounts)
+            .where(eq(accounts.id, accountId))
+            .for("no key update");
+        const [p] = await tx
+            .select()
+            .from(paymentRequests)
+            .where(
+                and(
+                    eq(paymentRequests.accountId, accountId),
+                    eq(paymentRequests.requestId, requestId),
+                ),
+            )
+            .for("update");
+        await fn(tx, p);
+    });
+
+const setPayment = (
+    tx: Database,
+    id: string,
+    set: Partial<typeof paymentRequests.$inferInsert>,
+) =>
+    tx
+        .update(paymentRequests)
+        .set({ ...set, updatedAt: sql`now()` })
+        .where(eq(paymentRequests.id, id));
+
+/**
+ * One pass. Blocks up to `head - confirmations` are final: their events post to the ledger, update the
+ * policy/recipient mirror, confirm payments and fail reverted ones, then the cursor moves. The unconfirmed
+ * tail (the reorg overlap) is re-read every pass and only moves payments submitted <-> included (D9).
+ * Every effect is idempotent, so a crash before the cursor save just replays.
+ */
+export async function watchOnce(
+    db: Database,
+    client: PublicClient,
+    o: WatchOpts,
+) {
+    const usdc = o.usdc.toLowerCase();
+    const factory = o.factory.toLowerCase();
+    const head = await client.getBlockNumber({ cacheTime: 0 });
+    const safe = head - BigInt(o.confirmations);
+    const [cur] = await db
+        .select()
+        .from(chainCursors)
+        .where(eq(chainCursors.name, CURSOR));
+    const cursor = cur ? cur.block : o.fromBlock - 1n;
+
+    const rows = await db
+        .select({
+            id: accounts.id,
+            address: accounts.address,
+            deployBlock: accounts.deployBlock,
+        })
+        .from(accounts);
+    const known = new Map(rows.map((a) => [a.address, a.id]));
+    const born = new Map(
+        rows.flatMap((a) =>
+            a.deployBlock === null ? [] : [[a.address, a.deployBlock] as const],
+        ),
+    );
+
+    const c: Ctx = { db, client, known, born, usdc, factory };
+    if (cursor >= o.fromBlock) await backfill(c, o.fromBlock, cursor);
+
+    if (safe > cursor) {
+        // shortcut: one getLogs over the whole range and with no address filter: every matching event of every
+        // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then chunk the
+        // range and split it: Transfer with address usdc + args.to = known accounts, AccountCreated with address
+        // factory, account events with address = known accounts.
+        const logs = await client.getLogs({
+            events: EVENTS,
+            fromBlock: cursor + 1n,
+            toBlock: safe,
+        });
+        for (const l of logs) await applyFinal(c, l);
+        await failReverted(db, client, known, cursor + 1n, safe);
+        await db
+            .insert(chainCursors)
+            .values({ name: CURSOR, block: safe })
+            .onConflictDoUpdate({
+                target: chainCursors.name,
+                set: { block: safe, updatedAt: sql`now()` },
+            });
+    }
+
+    // Tail: Paid seen -> included; an included payment no longer in the tail was reorged out -> submitted.
+    const seen = new Set<string>();
+    if (head > safe) {
+        const logs = await client.getLogs({
+            events: PAID,
+            fromBlock: safe < 0n ? 0n : safe + 1n,
+            toBlock: head,
+        });
+        for (const l of logs) {
+            const accountId = known.get(l.address.toLowerCase());
+            if (!accountId || l.removed) continue;
+            const requestId = l.args.requestId!.toLowerCase();
+            seen.add(accountId + requestId);
+            await withPayment(db, accountId, requestId, async (tx, p) => {
+                if (p?.state === "submitted")
+                    await setPayment(tx, p.id, { state: "included" });
+            });
+        }
+    }
+    const included = await db
+        .select({
+            accountId: paymentRequests.accountId,
+            requestId: paymentRequests.requestId,
+        })
+        .from(paymentRequests)
+        .where(eq(paymentRequests.state, "included"));
+    for (const p of included)
+        if (!seen.has(p.accountId + p.requestId))
+            await withPayment(db, p.accountId, p.requestId, async (tx, r) => {
+                if (r?.state === "included")
+                    await setPayment(tx, r.id, { state: "submitted" });
+            });
+}
+
+type EventLog = GetLogsReturnType<undefined, typeof EVENTS>[number];
+
+// An agent row added after its AccountCreated was passed: mirror its accounts now and replay their events.
+// shortcut: re-reads [fromBlock, cursor] each pass while some agent has no account; fine on anvil.
+async function backfill(c: Ctx, fromBlock: bigint, cursor: bigint) {
+    const lonely = await c.db
+        .select({ agentId: agents.agentId, owner: agents.owner })
+        .from(agents)
+        .leftJoin(accounts, eq(accounts.agentId, agents.id))
+        .where(and(isNull(accounts.id), isNotNull(agents.owner)));
+    if (!lonely.length) return;
+    const created = (await c.client.getLogs({
+        address: c.factory as Address,
+        event: CREATED,
+        args: {
+            agentId: lonely.map((a) => a.agentId as `0x${string}`),
+            owner: lonely.map((a) => a.owner as Address),
+        },
+        fromBlock,
+        toBlock: cursor,
+    })) as EventLog[];
+    if (!created.length) return;
+    for (const l of created) await applyFinal(c, l);
+    // The new accounts' events plus USDC Transfers; the rest is already applied and replays as a no-op.
+    const logs = await c.client.getLogs({
+        address: [
+            ...created.map((l) => (l.args as { account: Address }).account),
+            c.usdc as Address,
+        ],
+        events: EVENTS,
+        fromBlock: created[0].blockNumber!,
+        toBlock: cursor,
+    });
+    for (const l of logs) await applyFinal(c, l);
+}
+
+// CREATE2 (D15): funds can reach the address before deploy, with no event we track. Book the balance
+// before the deploy block, plus USDC Transfers earlier in that block (the address was unknown then).
+async function bookPreDeploy(
+    c: Ctx,
+    l: EventLog,
+    accountId: string,
+    account: Address,
+) {
+    const key = `${l.transactionHash!.toLowerCase()}:${l.logIndex}`;
+    const blockNumber = l.blockNumber! - 1n;
+    const usdcBal = await c.client
+        .readContract({
+            address: c.usdc as Address,
+            abi: erc20Abi,
+            functionName: "balanceOf",
+            args: [account],
+            blockNumber,
+        })
+        .catch((e) => {
+            if (e instanceof ContractFunctionZeroDataError) return 0n; // USDC not deployed yet
+            throw e;
+        });
+    const ethBal = await c.client.getBalance({ address: account, blockNumber });
+    const fund = (sourceKey: string, token: string, amount: bigint) =>
+        postFunding(c.db, { sourceKey, accountId, token, amount });
+    await fund(key + ":usdc", c.usdc, usdcBal);
+    await fund(key + ":eth", ETH, ethBal);
+    // shortcut: ETH sent to the address earlier in the deploy block emits nothing and is not booked; reconciliation shows it.
+    const early = await c.client.getLogs({
+        address: c.usdc as Address,
+        event: TRANSFER,
+        args: { to: account },
+        fromBlock: l.blockNumber!,
+        toBlock: l.blockNumber!,
+    });
+    for (const t of early)
+        if (t.logIndex! < l.logIndex! && t.args.value !== undefined)
+            await fund(
+                `${t.transactionHash!.toLowerCase()}:${t.logIndex}`,
+                c.usdc,
+                t.args.value,
+            );
+}
+
+async function applyFinal(c: Ctx, l: EventLog) {
+    const { db, known, usdc, factory } = c;
+    const addr = l.address.toLowerCase();
+    const sourceKey = `${l.transactionHash!.toLowerCase()}:${l.logIndex}`;
+    const lc = (a: string) => a.toLowerCase();
+
+    if (l.eventName === "AccountCreated") {
+        if (addr !== factory) return;
+        const a = l.args as Required<typeof l.args>;
+        const [agent] = await db
+            .select({ id: agents.id, owner: agents.owner })
+            .from(agents)
+            .where(eq(agents.agentId, lc(a.agentId)));
+        // Accounts of agents we don't run are not ours to track.
+        if (!agent) return;
+        // deploy is permissionless (D19): anyone can use our agentId with an owner of their own.
+        if (agent.owner !== lc(a.owner))
+            return console.error(
+                `watcher: AccountCreated ${sourceKey} ignored: owner ${lc(a.owner)} is not the registered owner of agent ${agent.id}`,
+            );
+        const [row] = await db
+            .insert(accounts)
+            .values({
+                agentId: agent.id,
+                owner: lc(a.owner),
+                nonce: a.nonce.toString(),
+                address: lc(a.account),
+                deployBlock: l.blockNumber,
+            })
+            .onConflictDoUpdate({
+                target: accounts.address,
+                set: {
+                    deployBlock: sql`coalesce(${accounts.deployBlock}, excluded.deploy_block)`,
+                },
+            })
+            .returning({ id: accounts.id, deployBlock: accounts.deployBlock });
+        known.set(lc(a.account), row.id);
+        c.born.set(lc(a.account), row.deployBlock!);
+        await bookPreDeploy(c, l, row.id, a.account);
+        return;
+    }
+
+    if (l.eventName === "Transfer") {
+        const to = l.args.to && known.get(lc(l.args.to));
+        // Before the deploy block: already in the AccountCreated balance snapshot.
+        const at = l.args.to && c.born.get(lc(l.args.to));
+        if (at !== undefined && l.blockNumber! < at) return;
+        // Outflows are Paid / Withdrawn: counting their Transfer too would double-post.
+        if (addr === usdc && to && l.args.value !== undefined)
+            await postFunding(db, {
+                sourceKey,
+                accountId: to,
+                token: usdc,
+                amount: l.args.value,
+            });
+        return;
+    }
+
+    const accountId = known.get(addr);
+    if (!accountId) return;
+    switch (l.eventName) {
+        case "Received":
+            await postFunding(db, {
+                sourceKey,
+                accountId,
+                token: ETH,
+                amount: l.args.amount!,
+            });
+            return;
+        case "Withdrawn":
+            await postWithdrawal(db, {
+                sourceKey,
+                accountId,
+                token: lc(l.args.token!),
+                amount: l.args.amount!,
+            });
+            return;
+        case "PolicySet": {
+            const a = l.args as Required<typeof l.args>;
+            const set = {
+                allowed: a.allowed,
+                maxPerPayment: a.maxPerPayment.toString(),
+                maxPerWindow: a.maxPerWindow.toString(),
+            };
+            // hard_ceiling is off-chain only: never in the update set.
+            await db
+                .insert(accountPolicies)
+                .values({ accountId, token: lc(a.token), ...set })
+                .onConflictDoUpdate({
+                    target: [accountPolicies.accountId, accountPolicies.token],
+                    set: { ...set, updatedAt: sql`now()` },
+                });
+            return;
+        }
+        case "RecipientSet": {
+            const a = l.args as Required<typeof l.args>;
+            const key = {
+                accountId,
+                token: lc(a.token),
+                recipient: lc(a.recipient),
+            };
+            if (a.allowed)
+                await db
+                    .insert(accountRecipients)
+                    .values(key)
+                    .onConflictDoNothing();
+            else
+                await db
+                    .delete(accountRecipients)
+                    .where(
+                        and(
+                            eq(accountRecipients.accountId, accountId),
+                            eq(accountRecipients.token, key.token),
+                            eq(accountRecipients.recipient, key.recipient),
+                        ),
+                    );
+            return;
+        }
+        case "Paid": {
+            const a = l.args as Required<typeof l.args>;
+            await withPayment(db, accountId, lc(a.requestId), async (tx, p) => {
+                // A pay() to an agent hot wallet is a top-up (D6, D22).
+                const [hot] = await tx
+                    .select({ address: keyStore.address })
+                    .from(keyStore)
+                    .where(
+                        and(
+                            eq(keyStore.address, lc(a.recipient)),
+                            eq(keyStore.kind, "hot_wallet"),
+                        ),
+                    );
+                const post = hot ? postHotWalletTopUp : postPayment;
+                const m = { accountId, token: lc(a.token), amount: a.amount };
+                // Not ours (e.g. a session key used outside the backend): still booked, the chain moved the funds.
+                if (!p) {
+                    console.error(
+                        `watcher: Paid ${sourceKey} matches no payment request`,
+                    );
+                    return post(tx, { ...m, sourceKey });
+                }
+                if (p.state === "submitted" || p.state === "included")
+                    await setPayment(tx, p.id, { state: "confirmed" });
+                else if (p.state !== "confirmed")
+                    console.error(
+                        `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
+                    );
+                // The ledger follows the chain whatever the request state says.
+                await post(tx, {
+                    ...m,
+                    sourceKey: "payment:" + p.id,
+                    paymentId: p.id,
+                });
+            });
+            return;
+        }
+    }
+}
+
+// A reverted pay/payWithApproval of a submitted payment: failed, reservation released (D9).
+async function failReverted(
+    db: Database,
+    client: PublicClient,
+    known: Map<string, string>,
+    from: bigint,
+    to: bigint,
+) {
+    const [any] = await db
+        .select({ id: paymentRequests.id })
+        .from(paymentRequests)
+        .where(eq(paymentRequests.state, "submitted"))
+        .limit(1);
+    if (!any) return;
+    for (let b = from; b <= to; b++) {
+        const receipts = await client.getBlockReceipts({ blockNumber: b });
+        for (const r of receipts) {
+            const accountId = r.to && known.get(r.to.toLowerCase());
+            if (r.status !== "reverted" || !accountId) continue;
+            const t = await client.getTransaction({ hash: r.transactionHash });
+            let requestId: string;
+            try {
+                const d = decodeFunctionData({ abi: PAY_FNS, data: t.input });
+                requestId = d.args[0].requestId.toLowerCase();
+            } catch {
+                continue; // an owner call or junk, not a payment
+            }
+            // pay/payWithApproval are permissionless (D19): a stranger's reverted call with our requestId
+            // proves nothing about our tx. shortcut: used() misses our tx still pending in the mempool;
+            // when the executor stores the payment's tx hash, fail only on a revert of that hash.
+            const used = await client.readContract({
+                address: r.to as Address,
+                abi: USED,
+                functionName: "used",
+                args: [requestId as `0x${string}`],
+            });
+            if (used) continue;
+            await withPayment(db, accountId, requestId, async (tx, p) => {
+                if (p?.state !== "submitted") return;
+                if (p.windowIndex !== null)
+                    await tx
+                        .update(reservations)
+                        .set({
+                            reserved: sql`${reservations.reserved} - ${p.amount}`,
+                            updatedAt: sql`now()`,
+                        })
+                        .where(
+                            and(
+                                eq(reservations.accountId, accountId),
+                                eq(reservations.token, p.token),
+                                eq(reservations.windowIndex, p.windowIndex),
+                            ),
+                        );
+                await setPayment(tx, p.id, {
+                    state: "failed",
+                    reason: `reverted onchain: ${r.transactionHash}`,
+                    windowIndex: null,
+                });
+            });
+        }
+    }
+}
+
+// Background loop, one pass at a time.
+export function startWatcher(
+    db: Database,
+    client: PublicClient,
+    o: WatchOpts,
+    intervalMs: number,
+    log: { error: (...a: unknown[]) => void },
+) {
+    let running = false;
+    const tick = async () => {
+        if (running) return;
+        running = true;
+        try {
+            await watchOnce(db, client, o);
+        } catch (e) {
+            log.error(e);
+        } finally {
+            running = false;
+        }
+    };
+    setInterval(() => void tick(), intervalMs).unref();
+    void tick();
+}
