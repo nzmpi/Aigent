@@ -395,25 +395,6 @@ async function applyFinal(c: Ctx, l: EventLog) {
         case "Paid": {
             const a = l.args as Required<typeof l.args>;
             await withPayment(db, accountId, lc(a.requestId), async (tx, p) => {
-                // Not ours (e.g. a session key used outside the backend): still booked, the chain moved the funds.
-                if (!p) {
-                    console.error(
-                        `watcher: Paid ${sourceKey} matches no payment request`,
-                    );
-                    return postPayment(tx, {
-                        sourceKey,
-                        accountId,
-                        token: lc(a.token),
-                        amount: a.amount,
-                    });
-                }
-                if (p.state === "submitted" || p.state === "included")
-                    await setPayment(tx, p.id, { state: "confirmed" });
-                else if (p.state !== "confirmed")
-                    console.error(
-                        `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
-                    );
-                // The ledger follows the chain whatever the request state says.
                 // A pay() to an agent hot wallet is a top-up (D6, D22).
                 const [hot] = await tx
                     .select({ address: keyStore.address })
@@ -424,12 +405,26 @@ async function applyFinal(c: Ctx, l: EventLog) {
                             eq(keyStore.kind, "hot_wallet"),
                         ),
                     );
-                await (hot ? postHotWalletTopUp : postPayment)(tx, {
+                const post = hot ? postHotWalletTopUp : postPayment;
+                const m = { accountId, token: lc(a.token), amount: a.amount };
+                // Not ours (e.g. a session key used outside the backend): still booked, the chain moved the funds.
+                if (!p) {
+                    console.error(
+                        `watcher: Paid ${sourceKey} matches no payment request`,
+                    );
+                    return post(tx, { ...m, sourceKey });
+                }
+                if (p.state === "submitted" || p.state === "included")
+                    await setPayment(tx, p.id, { state: "confirmed" });
+                else if (p.state !== "confirmed")
+                    console.error(
+                        `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
+                    );
+                // The ledger follows the chain whatever the request state says.
+                await post(tx, {
+                    ...m,
                     sourceKey: "payment:" + p.id,
                     paymentId: p.id,
-                    accountId,
-                    token: lc(a.token),
-                    amount: a.amount,
                 });
             });
             return;

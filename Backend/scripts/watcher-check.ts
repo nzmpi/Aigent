@@ -305,6 +305,8 @@ try {
                 500_000n,
             );
             ok(r.status === "reverted", "foreign call reverted");
+            // The stranger's revert is final before our pay() lands.
+            await mine(CONF);
         }
         const sig = await sign(sk);
         const receipt = await send(
@@ -409,12 +411,23 @@ try {
 
     // A stranger's reverted call with our requestId must not fail our payment.
     const p4 = await payment(20n, { foreignFirst: true });
+    await tick();
+    const [res4] = await db
+        .select()
+        .from(s.reservations)
+        .where(
+            and(
+                eq(s.reservations.accountId, A),
+                eq(s.reservations.windowIndex, window),
+            ),
+        );
+    ok(
+        (await state(p4.id)).state === "included" && res4.reserved === "20",
+        "final foreign revert ignored: included, reservation kept",
+    );
     await mine(CONF);
     await tick();
-    ok(
-        (await state(p4.id)).state === "confirmed",
-        "foreign revert ignored, payment confirmed",
-    );
+    ok((await state(p4.id)).state === "confirmed", "p4 confirmed");
 
     // A pay() to an agent hot wallet posts as a top-up (D22).
     const hotWallet = await createKey(db, "hot_wallet", "x".repeat(32));
@@ -463,6 +476,28 @@ try {
         "unmatched Paid posted with log sourceKey",
     );
 
+    // An unmatched Paid to a hot wallet is a top-up too.
+    const p7 = await payment(5n, { row: false, to: hotWallet as Address });
+    await mine(CONF);
+    await tick();
+    const log7 = p7.receipt.logs.find(
+        (l) => l.address.toLowerCase() === acct.toLowerCase(),
+    )!;
+    const [orphanTop] = await db
+        .select()
+        .from(s.ledgerTransactions)
+        .where(
+            eq(
+                s.ledgerTransactions.sourceKey,
+                `${p7.receipt.transactionHash.toLowerCase()}:${log7.logIndex}`,
+            ),
+        );
+    ok(
+        orphanTop?.type === "hot_wallet_topup" &&
+            orphanTop.referenceId === null,
+        "unmatched Paid to a hot wallet posted as top-up",
+    );
+
     // Withdrawals, USDC and ETH.
     await send(owner, acct, acctAbi, "withdraw", [usdc, owner, 60n]);
     await send(owner, acct, acctAbi, "withdraw", [ETH, owner, 5n]);
@@ -476,7 +511,7 @@ try {
     });
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === chainUsdc &&
-            chainUsdc === 4855n,
+            chainUsdc === 4850n,
         "USDC ledger = balanceOf after withdrawal",
     );
     ok(
@@ -523,6 +558,47 @@ try {
         .where(eq(s.accountPolicies.accountId, acc2.id));
     ok(pol2?.maxPerWindow === "8", "late agent: policy replayed");
 
+    // USDC sent to the address in the deploy block, before AccountCreated.
+    const agentId4 = keccak256(toHex("agent-4"));
+    await db
+        .insert(s.agents)
+        .values({ agentId: agentId4, name: "a4", owner: owner.toLowerCase() });
+    const acct4 = await predict(agentId4);
+    await test.setAutomine(false);
+    const h1 = await W.writeContract({
+        address: usdc,
+        abi: usdcAbi,
+        functionName: "mint",
+        args: [acct4, 13n],
+    });
+    const h2 = await W.writeContract({
+        address: factory,
+        abi: art("AgentAccountFactory").abi,
+        functionName: "deploy",
+        args: [owner, agentId4, 1n],
+        gas: 3_000_000n,
+    });
+    await mine(1);
+    await test.setAutomine(true);
+    const [r1, r2] = await Promise.all(
+        [h1, h2].map((hash) => pub.waitForTransactionReceipt({ hash })),
+    );
+    ok(
+        r1.blockNumber === r2.blockNumber &&
+            r1.transactionIndex < r2.transactionIndex,
+        "mint and deploy in one block, mint first",
+    );
+    await mine(CONF);
+    await tick();
+    const [acc4] = await db
+        .select()
+        .from(s.accounts)
+        .where(eq(s.accounts.address, acct4.toLowerCase()));
+    ok(
+        (await accountBalance(db, acc4.id, usdc.toLowerCase())) === 13n,
+        "same-block pre-deploy Transfer booked: ledger = balanceOf",
+    );
+
     // A stranger deploys with our agentId and their own owner; an agent with no registered owner records nothing.
     const agentId3 = keccak256(toHex("agent-3"));
     await db.insert(s.agents).values({ agentId: agentId3, name: "a3" });
@@ -561,7 +637,7 @@ try {
     await tick();
     ok((await ledgerRows()) === before, "replay posts nothing");
     ok(
-        (await accountBalance(db, A, usdc.toLowerCase())) === 4855n &&
+        (await accountBalance(db, A, usdc.toLowerCase())) === 4850n &&
             (await accountBalance(db, acc2.id, usdc.toLowerCase())) === 350n,
         "balance unchanged by replay",
     );

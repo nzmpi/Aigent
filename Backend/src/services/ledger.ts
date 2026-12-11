@@ -129,12 +129,18 @@ export const postWithdrawal = (tx: Database, m: Move) =>
 // Hot-wallet top-up (D6): a pay() from the account to the agent's hot wallet. sourceKey: "payment:<id>", same as postPayment.
 export const postHotWalletTopUp = (
     tx: Database,
-    m: Move & { paymentId: string },
+    m: Move & { paymentId?: string },
 ) =>
-    move(tx, "hot_wallet_topup", m, false, "hot_wallet", {
-        referenceType: "payment_request",
-        referenceId: m.paymentId,
-    });
+    move(
+        tx,
+        "hot_wallet_topup",
+        m,
+        false,
+        "hot_wallet",
+        m.paymentId
+            ? { referenceType: "payment_request", referenceId: m.paymentId }
+            : undefined,
+    );
 
 // Balance is always a sum of entries, never a stored counter.
 export async function accountBalance(
