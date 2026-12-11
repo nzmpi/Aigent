@@ -101,6 +101,36 @@ try {
         "restored row loads",
     );
 
+    // Truncated tag must fail (tag length pinned to 16 bytes).
+    await db
+        .update(s.keyStore)
+        .set({ authTag: row.authTag.slice(0, 8) })
+        .where(eq(s.keyStore.address, addr));
+    await throws(
+        loadAccount(db, addr, "relayer", PW),
+        "truncated authTag fails",
+        /decryption failed/,
+    );
+    await db
+        .update(s.keyStore)
+        .set({ authTag: row.authTag })
+        .where(eq(s.keyStore.address, addr));
+
+    // Row re-labelled to another kind fails (kind is in the AAD).
+    await db
+        .update(s.keyStore)
+        .set({ kind: "hot_wallet" })
+        .where(eq(s.keyStore.address, addr));
+    await throws(
+        loadAccount(db, addr, "hot_wallet", PW),
+        "changed kind fails",
+        /decryption failed/,
+    );
+    await db
+        .update(s.keyStore)
+        .set({ kind: "relayer" })
+        .where(eq(s.keyStore.address, addr));
+
     // Row repointed at another address fails (AAD).
     const other = "0x" + "ab".repeat(20);
     await db

@@ -2,8 +2,9 @@ import {
     createCipheriv,
     createDecipheriv,
     randomBytes,
-    scryptSync,
+    scrypt,
 } from "node:crypto";
+import { promisify } from "node:util";
 import { eq } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import type { Hex } from "viem";
@@ -16,6 +17,13 @@ import type { Database } from "./intake.js";
 // Plaintext keys never leave this file except as a viem account; nothing here logs or returns them.
 // shortcut: password is not rotatable; re-encrypt all rows to change it, when ops needs it.
 
+// Async: scrypt runs on the thread pool, not the event loop.
+const kdf = promisify(scrypt) as (
+    p: string,
+    s: Buffer,
+    n: number,
+) => Promise<Buffer>;
+
 const aad = (kind: string, address: string) =>
     Buffer.from(`${kind}:${address}`);
 
@@ -26,10 +34,10 @@ function password(pw?: string): string {
     return v;
 }
 
-function encrypt(pk: Hex, kind: KeyKind, address: string, pw: string) {
+async function encrypt(pk: Hex, kind: KeyKind, address: string, pw: string) {
     const salt = randomBytes(16);
     const iv = randomBytes(12);
-    const c = createCipheriv("aes-256-gcm", scryptSync(pw, salt, 32), iv);
+    const c = createCipheriv("aes-256-gcm", await kdf(pw, salt, 32), iv);
     c.setAAD(aad(kind, address));
     const ciphertext = Buffer.concat([c.update(pk, "utf8"), c.final()]);
     return {
@@ -44,7 +52,11 @@ async function store(db: Database, kind: KeyKind, pk: Hex, pw?: string) {
     const address = privateKeyToAccount(pk).address.toLowerCase();
     await db
         .insert(keyStore)
-        .values({ kind, address, ...encrypt(pk, kind, address, password(pw)) });
+        .values({
+            kind,
+            address,
+            ...(await encrypt(pk, kind, address, password(pw))),
+        });
     return address;
 }
 
@@ -81,8 +93,9 @@ export async function loadAccount(
     try {
         const d = createDecipheriv(
             "aes-256-gcm",
-            scryptSync(pwd, Buffer.from(r.salt, "hex"), 32),
+            await kdf(pwd, Buffer.from(r.salt, "hex"), 32),
             Buffer.from(r.iv, "hex"),
+            { authTagLength: 16 },
         );
         d.setAAD(aad(r.kind, r.address));
         d.setAuthTag(Buffer.from(r.authTag, "hex"));
