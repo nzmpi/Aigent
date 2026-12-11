@@ -608,6 +608,37 @@ try {
     );
     await confirm();
     ok((await row(p10.id)).state === "confirmed", "session key: confirmed");
+
+    // 11. A queued request without windowIndex is never signed: the claim fails with a clear error.
+    const [noWin] = await db
+        .insert(s.paymentRequests)
+        .values({
+            agentId: agent.id,
+            accountId: A,
+            idempotencyKey: "no-window",
+            requestHash: "h",
+            requestId: keccak256(toHex("no-window")),
+            token: U,
+            recipient: recipient.toLowerCase(),
+            amount: "2",
+            purpose: "p",
+            state: "queued",
+        })
+        .returning();
+    const [jw] = await db
+        .insert(s.jobs)
+        .values({ type: "submit_payment", payload: { paymentId: noWin.id } })
+        .returning();
+    const noncesW = await nonces();
+    await submitQueued(db, pub, o, log);
+    const jw1 = (await db.select().from(s.jobs).where(eq(s.jobs.id, jw.id)))[0];
+    ok(
+        jw1.status === "pending" &&
+            jw1.lastError?.includes("has no windowIndex") &&
+            !(await txOf(noWin.id)) &&
+            (await nonces()) === noncesW,
+        "no windowIndex: not signed or sent, job retried with the error",
+    );
 } finally {
     await drop();
     anvil.kill();

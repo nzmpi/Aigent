@@ -200,7 +200,12 @@ async function claimOne(
                 .where(eq(paymentRequests.id, paymentId));
             // Never past the reserved window (D5): a late tx reverts with Expired instead of counting in the next one.
             const ttlEnd = now + BigInt(o.intentTtlSeconds);
-            const windowEnd = ((ref.windowIndex ?? 0n) + 1n) * 86_400n - 1n;
+            // M5: an approved request (D3) has no reservation; skip the clamp for it instead.
+            if (ref.windowIndex === null)
+                throw new Error(
+                    `executor: queued payment ${paymentId} has no windowIndex`,
+                );
+            const windowEnd = (ref.windowIndex + 1n) * 86_400n - 1n;
             const deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
             // Before the locks: this may read chain and decrypt a key.
             const session = await sessionKey(
@@ -292,11 +297,36 @@ async function claimOne(
         if (!job) throw e;
         // The claim rolled back, nothing was sent: retry the job later with backoff. Out of retries:
         // the request goes queued -> failed with its reservation released (D9), in the same transaction.
-        const j = job;
-        const attempts = j.attempts + 1;
-        const last = attempts >= MAX_ATTEMPTS;
-        const updateJob = (tx: Database) =>
-            tx
+        const id = job.id;
+        // Claim lock order: job row (only while still pending), then account, then request.
+        await db.transaction(async (tx) => {
+            const [held] = await tx
+                .select()
+                .from(jobs)
+                .where(and(eq(jobs.id, id), eq(jobs.status, "pending")))
+                .for("update");
+            if (!held) return; // another worker finished it
+            const attempts = held.attempts + 1;
+            const last = attempts >= MAX_ATTEMPTS;
+            if (last) {
+                const paymentId = (held.payload as { paymentId: string })
+                    .paymentId;
+                const [ref] = await tx
+                    .select()
+                    .from(paymentRequests)
+                    .where(eq(paymentRequests.id, paymentId));
+                if (ref)
+                    await withPayment(
+                        tx,
+                        ref.accountId,
+                        ref.requestId,
+                        async (t, p) => {
+                            if (p?.state === "queued")
+                                await failPayment(t, p, `submit failed: ${e}`);
+                        },
+                    );
+            }
+            await tx
                 .update(jobs)
                 .set({
                     attempts,
@@ -305,26 +335,8 @@ async function claimOne(
                     lastError: String(e),
                     updatedAt: sql`now()`,
                 })
-                .where(eq(jobs.id, j.id));
-        const paymentId = (j.payload as { paymentId: string }).paymentId;
-        const [ref] = last
-            ? await db
-                  .select()
-                  .from(paymentRequests)
-                  .where(eq(paymentRequests.id, paymentId))
-            : [];
-        if (ref)
-            await withPayment(
-                db,
-                ref.accountId,
-                ref.requestId,
-                async (tx, p) => {
-                    if (p?.state === "queued")
-                        await failPayment(tx, p, `submit failed: ${e}`);
-                    await updateJob(tx);
-                },
-            );
-        else await updateJob(db);
+                .where(eq(jobs.id, id));
+        });
         throw e;
     }
 }
