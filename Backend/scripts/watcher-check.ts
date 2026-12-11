@@ -494,16 +494,8 @@ try {
 
     // Replay from block 0: nothing posts twice, mirror unchanged.
     const before = await ledgerRows();
-    const keysBefore = new Set(
-        (await db.select().from(s.ledgerTransactions)).map((t) => t.sourceKey),
-    );
     await db.delete(s.chainCursors);
     await tick();
-    console.log(
-        (await db.select().from(s.ledgerTransactions))
-            .filter((t) => !keysBefore.has(t.sourceKey))
-            .map((t) => [t.type, t.sourceKey, t.createdAt]),
-    );
     ok((await ledgerRows()) === before, "replay posts nothing");
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === 4865n &&

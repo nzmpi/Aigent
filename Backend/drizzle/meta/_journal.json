@@ -19,8 +19,15 @@
     {
       "idx": 2,
       "version": "7",
-      "when": 1796990989976,
-      "tag": "0002_watcher_cursor",
+      "when": 1796944632579,
+      "tag": "0002_wakeful_venus",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796991776982,
+      "tag": "0003_watcher",
       "breakpoints": true
     }
   ]
