@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import type { PgDatabase } from "drizzle-orm/pg-core";
 import { encodeAbiParameters, isAddress, keccak256 } from "viem";
 import {
@@ -7,6 +7,7 @@ import {
     accountRecipients,
     accounts,
     agents,
+    jobs,
     paymentRequests,
     reservations,
 } from "../db/schema.js";
@@ -86,8 +87,8 @@ async function loadPolicy(
 
 /**
  * Takes a payment request from `received` to queued | awaiting_approval | rejected (D9).
- * Order: hard rules (snapshot, no lock), idempotency, then reservation and state move under
- * the account row lock. `windowIndex` = latest block.timestamp / 1 days (D5), from the caller.
+ * Order: idempotency, then hard rules (snapshot, no lock), then reservation and state move under
+ * the account row lock (finishReceived). `windowIndex` = latest block.timestamp / 1 days (D5), from the caller.
  * Returns the payment_requests row. Same key + same body replays it; other body is a 409.
  */
 export async function intakePayment(
@@ -106,10 +107,7 @@ export async function intakePayment(
     if (!acct)
         throw new AppError("Unknown account for agent", 404, "not_found");
 
-    // 1. Hard rules, fail fast without taking the account lock.
-    const hard = hardRule(await loadPolicy(db, acct.id, i.token), i.amount);
-
-    // 2. Idempotency. The insert commits alone: the `received` transition.
+    // 1. Idempotency. The insert commits alone: the `received` transition.
     const requestHash = createHash("sha256")
         .update(
             JSON.stringify([
@@ -162,10 +160,28 @@ export async function intakePayment(
                 "idempotency_conflict",
             );
         // Already decided: replay. Still `received` (crash or concurrent twin): finish it below.
-        // shortcut: a request left in received without a replay stays there; add a sweep when the executor (M3) lands.
+        // A request left in received with no replay is finished by sweepReceived.
         if (row.state !== "received") return row;
     }
-    const id = row.id;
+    return finishReceived(db, row, windowIndex);
+}
+
+type Payment = typeof paymentRequests.$inferSelect;
+
+/**
+ * Hard rules, then reservation and the state move out of `received`, one transaction. Idempotent: a
+ * request no longer in `received` is returned as it is. A move to `queued` enqueues its submit job.
+ */
+export async function finishReceived(
+    db: Database,
+    row: Payment,
+    windowIndex: bigint,
+) {
+    const { id } = row;
+    const i = { ...row, amount: BigInt(row.amount) };
+    const acct = { id: row.accountId };
+    // 2. Hard rules, fail fast without taking the account lock.
+    const hard = hardRule(await loadPolicy(db, acct.id, i.token), i.amount);
 
     // 3. State move, one transaction.
     return db.transaction(async (tx) => {
@@ -261,6 +277,34 @@ export async function intakePayment(
                     updatedAt: sql`now()`,
                 },
             });
+        await tx.insert(jobs).values({
+            type: SUBMIT_PAYMENT,
+            payload: { paymentId: id },
+        });
         return move({ state: "queued", reason: null, windowIndex });
     });
+}
+
+export const SUBMIT_PAYMENT = "submit_payment";
+
+// Finishes requests left in `received` (a crash between the insert and the move, and no replay).
+export async function sweepReceived(
+    db: Database,
+    windowIndex: bigint,
+    olderThanMs: number,
+) {
+    const stale = await db
+        .select()
+        .from(paymentRequests)
+        .where(
+            and(
+                eq(paymentRequests.state, "received"),
+                lt(
+                    paymentRequests.updatedAt,
+                    sql`now() - make_interval(secs => ${olderThanMs / 1000})`,
+                ),
+            ),
+        );
+    for (const r of stale) await finishReceived(db, r, windowIndex);
+    return stale.length;
 }

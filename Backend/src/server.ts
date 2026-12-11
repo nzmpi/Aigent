@@ -23,3 +23,23 @@ if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {
         app.log,
     );
 }
+
+if (config.KEY_ENCRYPTION_PASSWORD && config.EXECUTOR_INTERVAL_MS) {
+    const [{ db }, { getClient }, { startExecutor }] = await Promise.all([
+        import("./db/index.js"),
+        import("./chain/client.js"),
+        import("./services/executor.js"),
+    ]);
+    startExecutor(
+        db,
+        getClient(),
+        {
+            chainId: config.CHAIN_ID,
+            stuckMs: config.TX_STUCK_MS,
+            intentTtlSeconds: config.INTENT_TTL_SECONDS,
+            receivedGraceMs: config.RECEIVED_GRACE_MS,
+        },
+        config.EXECUTOR_INTERVAL_MS,
+        app.log,
+    );
+}
