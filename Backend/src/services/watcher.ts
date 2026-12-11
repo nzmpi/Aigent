@@ -14,11 +14,17 @@ import {
     accounts,
     agents,
     chainCursors,
+    keyStore,
     paymentRequests,
     reservations,
 } from "../db/schema.js";
 import type { Database } from "./intake.js";
-import { postFunding, postPayment, postWithdrawal } from "./ledger.js";
+import {
+    postFunding,
+    postHotWalletTopUp,
+    postPayment,
+    postWithdrawal,
+} from "./ledger.js";
 
 const EVENTS = parseAbi([
     "event AccountCreated(address indexed owner, bytes32 indexed agentId, uint256 nonce, address account)",
@@ -400,8 +406,17 @@ async function applyFinal(c: Ctx, l: EventLog) {
                         `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
                     );
                 // The ledger follows the chain whatever the request state says.
-                // shortcut: top-ups (D6) also post as payments, until hot wallets are known (key store); then use postHotWalletTopUp.
-                await postPayment(tx, {
+                // A pay() to an agent hot wallet is a top-up (D6, D22).
+                const [hot] = await tx
+                    .select({ address: keyStore.address })
+                    .from(keyStore)
+                    .where(
+                        and(
+                            eq(keyStore.address, lc(a.recipient)),
+                            eq(keyStore.kind, "hot_wallet"),
+                        ),
+                    );
+                await (hot ? postHotWalletTopUp : postPayment)(tx, {
                     sourceKey: "payment:" + p.id,
                     paymentId: p.id,
                     accountId,

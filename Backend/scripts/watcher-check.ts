@@ -20,6 +20,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import * as s from "../src/db/schema.js";
+import { createKey } from "../src/services/keystore.js";
 import { accountBalance } from "../src/services/ledger.js";
 import { watchOnce } from "../src/services/watcher.js";
 import { freshDb, ok } from "./lib/harness.js";
@@ -222,7 +223,11 @@ try {
     // row: false = a Paid the backend never requested. foreignFirst: a stranger's reverting call with our requestId lands first.
     const payment = async (
         amount: bigint,
-        { row = true, foreignFirst = false } = {},
+        {
+            row = true,
+            foreignFirst = false,
+            to = recipient,
+        }: { row?: boolean; foreignFirst?: boolean; to?: Address } = {},
     ) => {
         const requestId = keccak256(toHex("req-" + n++));
         const [p] = !row
@@ -236,7 +241,7 @@ try {
                       requestHash: "h",
                       requestId,
                       token: usdc.toLowerCase(),
-                      recipient: recipient.toLowerCase(),
+                      recipient: to.toLowerCase(),
                       amount: amount.toString(),
                       purpose: "p",
                       state: "submitted",
@@ -262,7 +267,7 @@ try {
         const intent = {
             account: acct,
             token: usdc,
-            recipient,
+            recipient: to,
             amount,
             requestId,
             deadline: 2n ** 40n,
@@ -411,6 +416,32 @@ try {
         "foreign revert ignored, payment confirmed",
     );
 
+    // A pay() to an agent hot wallet posts as a top-up (D22).
+    const hotWallet = await createKey(db, "hot_wallet", "x".repeat(32));
+    await send(owner, acct, acctAbi, "setRecipients", [
+        [{ token: usdc, recipient: hotWallet, allowed: true }],
+    ]);
+    const p6 = await payment(10n, { to: hotWallet as Address });
+    await mine(CONF);
+    await tick();
+    const [topUp] = await db
+        .select()
+        .from(s.ledgerTransactions)
+        .where(eq(s.ledgerTransactions.sourceKey, "payment:" + p6.id));
+    ok(
+        topUp?.type === "hot_wallet_topup" && topUp.referenceId === p6.id,
+        "Paid to a hot wallet posted as top-up",
+    );
+    ok(
+        (
+            await db
+                .select()
+                .from(s.ledgerTransactions)
+                .where(eq(s.ledgerTransactions.sourceKey, "payment:" + p4.id))
+        )[0]?.type === "payment",
+        "Paid to another recipient posted as payment",
+    );
+
     // A Paid with no payment request is still booked, under its log key.
     const p5 = await payment(15n, { row: false });
     await mine(CONF);
@@ -445,7 +476,7 @@ try {
     });
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === chainUsdc &&
-            chainUsdc === 4865n,
+            chainUsdc === 4855n,
         "USDC ledger = balanceOf after withdrawal",
     );
     ok(
@@ -498,7 +529,7 @@ try {
     await tick();
     ok((await ledgerRows()) === before, "replay posts nothing");
     ok(
-        (await accountBalance(db, A, usdc.toLowerCase())) === 4865n &&
+        (await accountBalance(db, A, usdc.toLowerCase())) === 4855n &&
             (await accountBalance(db, acc2.id, usdc.toLowerCase())) === 350n,
         "balance unchanged by replay",
     );
