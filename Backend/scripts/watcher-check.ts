@@ -305,8 +305,13 @@ try {
                 500_000n,
             );
             ok(r.status === "reverted", "foreign call reverted");
-            // The stranger's revert is final before our pay() lands.
+            // The stranger's revert is final while our pay() is not mined yet.
             await mine(CONF);
+            await tick();
+            ok(
+                (await state(p.id)).state === "submitted",
+                "final foreign revert before our tx: still submitted",
+            );
         }
         const sig = await sign(sk);
         const receipt = await send(
@@ -317,6 +322,33 @@ try {
             [intent, sig],
             500_000n,
         );
+        // As the executor records it: a replaced (fee-bumped) hash first, then the one that was mined.
+        if (row) {
+            const t = await pub.getTransaction({
+                hash: receipt.transactionHash,
+            });
+            // The reorg test drops a pay tx, so its nonce is mined again here.
+            await db
+                .delete(s.relayerTxs)
+                .where(
+                    and(
+                        eq(s.relayerTxs.relayer, relayer.toLowerCase()),
+                        eq(s.relayerTxs.nonce, BigInt(t.nonce)),
+                    ),
+                );
+            await db.insert(s.relayerTxs).values({
+                relayer: relayer.toLowerCase(),
+                nonce: BigInt(t.nonce),
+                paymentId: p.id,
+                to: acct.toLowerCase(),
+                data: t.input,
+                gas: t.gas,
+                maxFeePerGas: "0",
+                maxPriorityFeePerGas: "0",
+                hashes: [keccak256(toHex("replaced-" + n)), t.hash],
+                sentAt: new Date(),
+            });
+        }
         return { id: p.id, receipt };
     };
     const state = async (id: string) =>

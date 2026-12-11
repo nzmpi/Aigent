@@ -1,7 +1,6 @@
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import {
     ContractFunctionZeroDataError,
-    decodeFunctionData,
     erc20Abi,
     parseAbi,
     type Address,
@@ -16,6 +15,7 @@ import {
     chainCursors,
     keyStore,
     paymentRequests,
+    relayerTxs,
     reservations,
 } from "../db/schema.js";
 import type { Database } from "./intake.js";
@@ -39,12 +39,6 @@ const EVENTS = parseAbi([
 const PAID = EVENTS.filter((e) => e.name === "Paid");
 const CREATED = EVENTS.find((e) => e.name === "AccountCreated")!;
 const TRANSFER = EVENTS.find((e) => e.name === "Transfer")!;
-const PAY_FNS = parseAbi([
-    "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
-    "function pay(PaymentIntent intent, bytes sessionSig)",
-    "function payWithApproval(PaymentIntent intent, bytes ownerSig)",
-]);
-const USED = parseAbi(["function used(bytes32 requestId) view returns (bool)"]);
 const ETH = "0x0000000000000000000000000000000000000000";
 export const CURSOR = "watcher";
 
@@ -67,7 +61,7 @@ export interface WatchOpts {
 type Payment = typeof paymentRequests.$inferSelect;
 
 // One transition = one DB transaction. Lock order as intake: account row, then request row.
-const withPayment = (
+export const withPayment = (
     db: Database,
     accountId: string,
     requestId: string,
@@ -452,48 +446,51 @@ async function failReverted(
         for (const r of receipts) {
             const accountId = r.to && known.get(r.to.toLowerCase());
             if (r.status !== "reverted" || !accountId) continue;
-            const t = await client.getTransaction({ hash: r.transactionHash });
-            let requestId: string;
-            try {
-                const d = decodeFunctionData({ abi: PAY_FNS, data: t.input });
-                requestId = d.args[0].requestId.toLowerCase();
-            } catch {
-                continue; // an owner call or junk, not a payment
-            }
             // pay/payWithApproval are permissionless (D19): a stranger's reverted call with our requestId
-            // proves nothing about our tx. shortcut: used() misses our tx still pending in the mempool;
-            // when the executor stores the payment's tx hash, fail only on a revert of that hash.
-            const used = await client.readContract({
-                address: r.to as Address,
-                abi: USED,
-                functionName: "used",
-                args: [requestId as `0x${string}`],
-            });
-            if (used) continue;
-            await withPayment(db, accountId, requestId, async (tx, p) => {
-                if (p?.state !== "submitted") return;
-                if (p.windowIndex !== null)
-                    await tx
-                        .update(reservations)
-                        .set({
-                            reserved: sql`${reservations.reserved} - ${p.amount}`,
-                            updatedAt: sql`now()`,
-                        })
-                        .where(
-                            and(
-                                eq(reservations.accountId, accountId),
-                                eq(reservations.token, p.token),
-                                eq(reservations.windowIndex, p.windowIndex),
-                            ),
-                        );
-                await setPayment(tx, p.id, {
-                    state: "failed",
-                    reason: `reverted onchain: ${r.transactionHash}`,
-                    windowIndex: null,
-                });
+            // proves nothing. Only a revert of a hash the executor signed for the payment (any fee bump) fails it.
+            const [ours] = await db
+                .select({ requestId: paymentRequests.requestId })
+                .from(relayerTxs)
+                .innerJoin(
+                    paymentRequests,
+                    eq(paymentRequests.id, relayerTxs.paymentId),
+                )
+                .where(
+                    and(
+                        sql`${relayerTxs.hashes} @> array[${r.transactionHash.toLowerCase()}]::text[]`,
+                        eq(paymentRequests.accountId, accountId),
+                    ),
+                );
+            if (!ours) continue;
+            await withPayment(db, accountId, ours.requestId, async (tx, p) => {
+                if (p?.state === "submitted")
+                    await failPayment(
+                        tx,
+                        p,
+                        `reverted onchain: ${r.transactionHash}`,
+                    );
             });
         }
     }
+}
+
+// -> failed, reservation released (D9). Call under withPayment's locks.
+export async function failPayment(tx: Database, p: Payment, reason: string) {
+    if (p.windowIndex !== null)
+        await tx
+            .update(reservations)
+            .set({
+                reserved: sql`${reservations.reserved} - ${p.amount}`,
+                updatedAt: sql`now()`,
+            })
+            .where(
+                and(
+                    eq(reservations.accountId, p.accountId),
+                    eq(reservations.token, p.token),
+                    eq(reservations.windowIndex, p.windowIndex),
+                ),
+            );
+    await setPayment(tx, p.id, { state: "failed", reason, windowIndex: null });
 }
 
 // Background loop, one pass at a time.

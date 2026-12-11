@@ -225,6 +225,42 @@ export const keyStore = pgTable(
     ],
 );
 
+/* Executor (M3). */
+
+// One row per relayer key. next_nonce is assigned and bumped in the claim transaction.
+export const relayers = pgTable("relayers", {
+    address: text("address").primaryKey(),
+    nextNonce: bigint("next_nonce", { mode: "bigint" }).notNull(),
+    // Least recently used relayer is picked first.
+    updatedAt: updatedAt(),
+});
+
+// One tx slot per (relayer, nonce): a payment's pay() call, or a zero-value self-transfer filling a gap.
+// Every signed version (resend, fee bump) appends its hash, before broadcast: a revert of any of them is ours.
+export const relayerTxs = pgTable(
+    "relayer_txs",
+    {
+        relayer: text("relayer").notNull(),
+        nonce: bigint("nonce", { mode: "bigint" }).notNull(),
+        // Null = gap filler.
+        paymentId: uuid("payment_id")
+            .unique()
+            .references(() => paymentRequests.id),
+        to: text("to").notNull(),
+        data: text("data").notNull(),
+        gas: bigint("gas", { mode: "bigint" }).notNull(),
+        maxFeePerGas: bigAmount("max_fee_per_gas").notNull(),
+        maxPriorityFeePerGas: bigAmount("max_priority_fee_per_gas").notNull(),
+        hashes: text("hashes").array().notNull(),
+        sentAt: timestamp("sent_at", { withTimezone: true }).notNull(),
+        createdAt: createdAt(),
+    },
+    (t) => [
+        primaryKey({ columns: [t.relayer, t.nonce] }),
+        index("relayer_txs_hashes_idx").using("gin", t.hashes),
+    ],
+);
+
 /* Work queues. Workers claim rows with FOR UPDATE SKIP LOCKED. */
 
 export const jobs = pgTable(

@@ -21,6 +21,14 @@ const schema = z.object({
     RECONCILE_INTERVAL_MS: z.coerce.number().int().min(0).default(60000),
     // First block to scan when no cursor is stored yet.
     WATCH_FROM_BLOCK: z.coerce.bigint().min(0n).default(0n),
+    // Executor (M3): runs when KEY_ENCRYPTION_PASSWORD is set; 0 disables it.
+    EXECUTOR_INTERVAL_MS: z.coerce.number().int().min(0).default(1000),
+    // An unmined tx is bumped (or resent, if dropped) after this.
+    TX_STUCK_MS: z.coerce.number().int().min(0).default(30_000),
+    // Intent deadline = latest block timestamp + this.
+    INTENT_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
+    // Requests stuck in `received` this long are finished by the sweep.
+    RECEIVED_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
     LLM_BASE_URL: z.url().default("http://127.0.0.1:11434/v1"),
     // Set by the M4 benchmark.
     LLM_MODEL: z.string().optional(),
