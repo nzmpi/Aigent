@@ -1,5 +1,5 @@
 {
-  "id": "86997d3a-bb09-42bf-8e89-7346770114c8",
+  "id": "c52a01d9-5c18-4e15-b729-5718f845c984",
   "prevId": "e52784e6-fe49-4ab7-b316-252311580917",
   "version": "7",
   "dialect": "postgresql",
@@ -272,6 +272,12 @@
           "type": "text",
           "primaryKey": false,
           "notNull": true
+        },
+        "owner": {
+          "name": "owner",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "created_at": {
           "name": "created_at",

@@ -4,4 +4,5 @@ CREATE TABLE "chain_cursors" (
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-ALTER TABLE "accounts" ADD COLUMN "deploy_block" bigint;
+ALTER TABLE "accounts" ADD COLUMN "deploy_block" bigint;--> statement-breakpoint
+ALTER TABLE "agents" ADD COLUMN "owner" text;

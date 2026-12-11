@@ -29,6 +29,8 @@ export const agents = pgTable("agents", {
     // bytes32 used in the factory salt (D15) and in requestId (D2).
     agentId: text("agent_id").notNull().unique(),
     name: text("name").notNull(),
+    // The only owner whose AccountCreated the watcher records for this agent. Null = none recorded.
+    owner: text("owner"),
     createdAt: createdAt(),
 });
 

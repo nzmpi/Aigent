@@ -1,4 +1,4 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import {
     ContractFunctionZeroDataError,
     decodeFunctionData,
@@ -200,15 +200,18 @@ type EventLog = GetLogsReturnType<undefined, typeof EVENTS>[number];
 // shortcut: re-reads [fromBlock, cursor] each pass while some agent has no account; fine on anvil.
 async function backfill(c: Ctx, fromBlock: bigint, cursor: bigint) {
     const lonely = await c.db
-        .select({ agentId: agents.agentId })
+        .select({ agentId: agents.agentId, owner: agents.owner })
         .from(agents)
         .leftJoin(accounts, eq(accounts.agentId, agents.id))
-        .where(isNull(accounts.id));
+        .where(and(isNull(accounts.id), isNotNull(agents.owner)));
     if (!lonely.length) return;
     const created = (await c.client.getLogs({
         address: c.factory as Address,
         event: CREATED,
-        args: { agentId: lonely.map((a) => a.agentId as `0x${string}`) },
+        args: {
+            agentId: lonely.map((a) => a.agentId as `0x${string}`),
+            owner: lonely.map((a) => a.owner as Address),
+        },
         fromBlock,
         toBlock: cursor,
     })) as EventLog[];
@@ -281,11 +284,16 @@ async function applyFinal(c: Ctx, l: EventLog) {
         if (addr !== factory) return;
         const a = l.args as Required<typeof l.args>;
         const [agent] = await db
-            .select({ id: agents.id })
+            .select({ id: agents.id, owner: agents.owner })
             .from(agents)
             .where(eq(agents.agentId, lc(a.agentId)));
         // Accounts of agents we don't run are not ours to track.
         if (!agent) return;
+        // deploy is permissionless (D19): anyone can use our agentId with an owner of their own.
+        if (agent.owner !== lc(a.owner))
+            return console.error(
+                `watcher: AccountCreated ${sourceKey} ignored: owner ${lc(a.owner)} is not the registered owner of agent ${agent.id}`,
+            );
         const [row] = await db
             .insert(accounts)
             .values({

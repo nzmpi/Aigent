@@ -103,7 +103,7 @@ try {
     const agentId = keccak256(toHex("agent-1"));
     const [agent] = await db
         .insert(s.agents)
-        .values({ agentId, name: "a1" })
+        .values({ agentId, name: "a1", owner: owner.toLowerCase() })
         .returning();
     const predict = async (id: Hex) =>
         (await pub.readContract({
@@ -504,7 +504,7 @@ try {
     await tick();
     const [agent2] = await db
         .insert(s.agents)
-        .values({ agentId: agentId2, name: "a2" })
+        .values({ agentId: agentId2, name: "a2", owner: owner.toLowerCase() })
         .returning();
     await tick();
     const [acc2] = await db
@@ -522,6 +522,38 @@ try {
         .from(s.accountPolicies)
         .where(eq(s.accountPolicies.accountId, acc2.id));
     ok(pol2?.maxPerWindow === "8", "late agent: policy replayed");
+
+    // A stranger deploys with our agentId and their own owner; an agent with no registered owner records nothing.
+    const agentId3 = keccak256(toHex("agent-3"));
+    await db.insert(s.agents).values({ agentId: agentId3, name: "a3" });
+    const rowsBefore = await ledgerRows();
+    const accountsBefore = (await db.select().from(s.accounts)).length;
+    for (const id of [agentId, agentId3]) {
+        await send(relayer, factory, art("AgentAccountFactory").abi, "deploy", [
+            relayer,
+            id,
+            9n,
+        ]);
+        const foreign = (await pub.readContract({
+            address: factory,
+            abi: art("AgentAccountFactory").abi,
+            functionName: "predict",
+            args: [relayer, id, 9n],
+        })) as Address;
+        await send(owner, usdc, usdcAbi, "mint", [foreign, 11n]);
+    }
+    await send(owner, factory, art("AgentAccountFactory").abi, "deploy", [
+        owner,
+        agentId3,
+        1n,
+    ]);
+    await mine(CONF);
+    await tick();
+    ok(
+        (await db.select().from(s.accounts)).length === accountsBefore,
+        "foreign-owner and unregistered-owner accounts not mirrored",
+    );
+    ok((await ledgerRows()) === rowsBefore, "and nothing posted for them");
 
     // Replay from block 0: nothing posts twice, mirror unchanged.
     const before = await ledgerRows();
