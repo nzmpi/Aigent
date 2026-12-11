@@ -17,6 +17,8 @@ const schema = z.object({
         .regex(/^0x[0-9a-fA-F]{40}$/)
         .optional(),
     WATCH_INTERVAL_MS: z.coerce.number().int().min(0).default(1000),
+    // 0 disables reconciliation (I5).
+    RECONCILE_INTERVAL_MS: z.coerce.number().int().min(0).default(60000),
     // First block to scan when no cursor is stored yet.
     WATCH_FROM_BLOCK: z.coerce.bigint().min(0n).default(0n),
     // Executor (M3): runs when KEY_ENCRYPTION_PASSWORD is set; 0 disables it.

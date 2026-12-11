@@ -9,7 +9,7 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "start": "node --env-file-if-exists=.env dist/server.js",
     "db:generate": "drizzle-kit generate",
-    "test": "tsx scripts/health-check.ts && tsx scripts/rules-check.ts && tsx --env-file-if-exists=.env scripts/intake-check.ts && tsx --env-file-if-exists=.env scripts/ledger-check.ts && tsx --env-file-if-exists=.env scripts/keystore-check.ts && tsx --env-file-if-exists=.env scripts/watcher-check.ts && tsx --env-file-if-exists=.env scripts/executor-check.ts",
+    "test": "tsx scripts/health-check.ts && tsx scripts/rules-check.ts && tsx --env-file-if-exists=.env scripts/intake-check.ts && tsx --env-file-if-exists=.env scripts/ledger-check.ts && tsx --env-file-if-exists=.env scripts/keystore-check.ts && tsx --env-file-if-exists=.env scripts/watcher-check.ts && tsx --env-file-if-exists=.env scripts/reconcile-check.ts && tsx --env-file-if-exists=.env scripts/executor-check.ts",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx}\"",
     "db:migrate": "tsx --env-file-if-exists=.env src/migrate.ts"
   },

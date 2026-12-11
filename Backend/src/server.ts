@@ -21,6 +21,7 @@ if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {
         },
         config.WATCH_INTERVAL_MS,
         app.log,
+        config.RECONCILE_INTERVAL_MS,
     );
 }
 

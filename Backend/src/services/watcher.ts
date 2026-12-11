@@ -19,6 +19,7 @@ import {
     reservations,
 } from "../db/schema.js";
 import type { Database } from "./intake.js";
+import { reconcileOnce } from "./reconcile.js";
 import {
     postFunding,
     postHotWalletTopUp,
@@ -39,7 +40,7 @@ const PAID = EVENTS.filter((e) => e.name === "Paid");
 const CREATED = EVENTS.find((e) => e.name === "AccountCreated")!;
 const TRANSFER = EVENTS.find((e) => e.name === "Transfer")!;
 const ETH = "0x0000000000000000000000000000000000000000";
-const CURSOR = "watcher";
+export const CURSOR = "watcher";
 
 interface Ctx {
     db: Database;
@@ -499,13 +500,19 @@ export function startWatcher(
     o: WatchOpts,
     intervalMs: number,
     log: { error: (...a: unknown[]) => void },
+    reconcileMs = 0, // reconcile (I5) after a successful pass, at most this often; 0 = never
 ) {
     let running = false;
+    let lastReconcile = Date.now();
     const tick = async () => {
         if (running) return;
         running = true;
         try {
             await watchOnce(db, client, o);
+            if (reconcileMs && Date.now() - lastReconcile >= reconcileMs) {
+                lastReconcile = Date.now();
+                await reconcileOnce(db, client, o.usdc, log);
+            }
         } catch (e) {
             log.error(e);
         } finally {
