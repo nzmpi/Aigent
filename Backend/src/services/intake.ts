@@ -164,11 +164,18 @@ export async function intakePayment(
         if (row.state !== "received") return row;
     }
     // A function is called only now, so replaying a decided request needs no chain node.
-    return finishReceived(
-        db,
-        row,
-        typeof windowIndex === "function" ? await windowIndex() : windowIndex,
-    );
+    let w: bigint;
+    if (typeof windowIndex === "function") {
+        try {
+            w = await windowIndex();
+        } catch (e) {
+            // The row is saved: return it as `received`. The caller retries with the same key, or
+            // sweepReceived finishes it. Only this failure is caught here.
+            console.error("intake: window index failed", e);
+            return row;
+        }
+    } else w = windowIndex;
+    return finishReceived(db, row, w);
 }
 
 type Payment = typeof paymentRequests.$inferSelect;

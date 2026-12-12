@@ -9,6 +9,7 @@ import { eq } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
+import { sweepReceived } from "../src/services/intake.js";
 import { postFunding } from "../src/services/ledger.js";
 import { freshDb, ok } from "./lib/harness.js";
 
@@ -390,7 +391,7 @@ try {
         "batch: 400, no payment",
     );
 
-    // Chain node down: a replay needs no window index; a new request gets a generic error.
+    // Chain node down: a replay needs no window index; a new request is saved as received.
     const down = await start(10_000, {
         windowIndex: async () => {
             throw new Error("secret node failure");
@@ -409,17 +410,85 @@ try {
             rep.data?.payment_id === p1.data.payment_id,
             "node down: replay works",
         );
-        const nw = await call(
-            c2,
-            "request_payment",
-            pay({ idempotency_key: "nd" }),
+        // New request with the node down: the saved row comes back as `received`, with its id.
+        const nd = () =>
+            call(c2, "request_payment", pay({ idempotency_key: "nd" }));
+        const nw = await nd();
+        ok(
+            nw.data?.state === "received" &&
+                nw.data.meaning.includes("Being processed"),
+            "node down: new request is received, with its payment id",
         );
         ok(
-            nw.err && nw.text === "Internal error. Try again later.",
-            "node down: new request gets a generic error",
+            (await nd()).data?.payment_id === nw.data.payment_id,
+            "node down: same-key retry gives the same payment",
+        );
+        const reservedNow = async () =>
+            BigInt(
+                (
+                    await db
+                        .select()
+                        .from(s.reservations)
+                        .where(eq(s.reservations.accountId, A.accts[0].id))
+                ).find((r) => r.windowIndex === W && r.token === USDC)
+                    ?.reserved ?? 0,
+            );
+        const jobsFor = async () =>
+            (await db.select().from(s.jobs)).filter(
+                (j) =>
+                    (j.payload as { paymentId?: string }).paymentId ===
+                    nw.data.payment_id,
+            ).length;
+        const r0 = await reservedNow();
+        ok((await jobsFor()) === 0, "node down: no job yet");
+        await sweepReceived(db, W, 0);
+        const done = await nd();
+        ok(
+            done.data?.payment_id === nw.data.payment_id &&
+                done.data.state === "queued" &&
+                (await jobsFor()) === 1 &&
+                (await reservedNow()) === r0 + 50n,
+            "sweep queues it once: one job, one reservation",
+        );
+        // Nothing is added after the sweep.
+        ok(
+            (await jobsFor()) === 1 && (await reservedNow()) === r0 + 50n,
+            "retry after sweep adds nothing",
         );
     } finally {
         await down.app.close();
+    }
+
+    // An unexpected failure inside a tool gives a generic message, not the raw error.
+    const flaky = await start(10_000, {
+        db: new Proxy(db, {
+            get: (t, k) =>
+                k === "transaction"
+                    ? () => {
+                          throw new Error("secret tx failure");
+                      }
+                    : Reflect.get(t, k),
+        }),
+    });
+    try {
+        const c3 = new Client({ name: "check", version: "1.0.0" });
+        await c3.connect(
+            new StreamableHTTPClientTransport(flaky.url, {
+                requestInit: { headers: { Authorization: `Bearer ${A.key}` } },
+            }),
+        );
+        clients.push(c3);
+        const g = await call(
+            c3,
+            "request_payment",
+            pay({ idempotency_key: "gd" }),
+        );
+        ok(
+            g.err && g.text === "Internal error. Try again later.",
+            "tool failure: generic error",
+        );
+    } finally {
+        await flaky.app.close();
     }
 
     // DB down: a made-up key gets a generic 500, not the failed SQL.
