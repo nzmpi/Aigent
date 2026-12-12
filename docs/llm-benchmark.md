@@ -2,7 +2,7 @@
 
 Date: 2026-12-12. Run on a quiet machine (no other agents, containers or models; the desktop may have been in use). "Load" is the 1-minute load average when each workload started: A starts were 1.0 to 2.0; B starts are higher (1.9 to 4.5) because they follow the same model's A run. Two earlier runs were withdrawn after review: the first ran next to other test suites, the second repeated the same 12 prompts every round, so Ollama's prompt cache made it too fast. All rows below are from the third run.
 
-Script: `Backend/scripts/llm-bench.ts` (manual, not in `npm test`). Ollama 0.40.21 `/v1`, local. Hardware: Intel i5-1155G7 (8 threads), 14 GB RAM, NVIDIA MX450 2 GB (models run partly on CPU). `temperature: 0`, 60 s cap per request, one unmeasured warm-up per workload with its own prompts, each model unloaded after its setup.
+Script: `Backend/scripts/llm-bench.ts` (manual, not in `npm test`). Ollama 0.40.21 `/v1`, local. `temperature: 0`, 60 s cap per request, one unmeasured warm-up per workload with its own prompts, each model unloaded after its setup.
 
 ## Workloads
 
