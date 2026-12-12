@@ -1,0 +1,307 @@
+import { and, eq, inArray, sql } from "drizzle-orm";
+import type { FastifyInstance } from "fastify";
+import rateLimit from "@fastify/rate-limit";
+import {
+    localhostHostValidation,
+    localhostOriginValidation,
+} from "@modelcontextprotocol/fastify";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
+import { z } from "zod/v4";
+import {
+    accountPolicies,
+    accountRecipients,
+    accounts,
+    ledgerEntries,
+    paymentRequests,
+} from "./db/schema.js";
+import { AppError } from "./errors.js";
+import { agentForKey } from "./services/agentKeys.js";
+import { intakePayment, type Database } from "./services/intake.js";
+import { accountBalance } from "./services/ledger.js";
+
+export interface McpDeps {
+    db: Database;
+    // Fixed window index = latest block.timestamp / 1 days (D5).
+    windowIndex: () => Promise<bigint>;
+    maxPerMinute: number;
+    log: { error: (o: unknown, m: string) => void };
+}
+
+const ADDRESS = z
+    .string()
+    .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x address (40 hex chars)");
+const ACCOUNT = ADDRESS.optional().describe(
+    "Your account address. Optional when you have exactly one account.",
+);
+
+class ToolError extends Error {}
+const text = (v: unknown) => ({
+    content: [{ type: "text" as const, text: JSON.stringify(v) }],
+});
+const fail = (m: string) => ({
+    isError: true,
+    content: [{ type: "text" as const, text: m }],
+});
+
+const MEANING: Record<string, string> = {
+    queued: "Accepted. It will be sent on chain.",
+    awaiting_approval:
+        "Needs the owner's approval. Do not retry; check later with get_payment.",
+    rejected: "Refused by policy. Do not retry the same payment.",
+    submitted: "Sent to the chain, not confirmed yet.",
+    included: "In a block, waiting for confirmations.",
+    confirmed: "Done.",
+    failed: "Failed. Nothing was paid.",
+    expired: "The owner did not approve in time. Nothing was paid.",
+    received: "Being processed. Check again with get_payment.",
+};
+
+// Never leaks internals: only AppError and ToolError messages reach the model.
+function guard<A>(deps: McpDeps, f: (a: A) => Promise<unknown>) {
+    return async (a: A) => {
+        try {
+            return text(await f(a));
+        } catch (e) {
+            if (e instanceof ToolError || e instanceof AppError)
+                return fail(e.message);
+            deps.log.error({ err: e }, "mcp tool failed");
+            return fail("Internal error. Try again later.");
+        }
+    };
+}
+
+function buildServer(deps: McpDeps, agentId: string) {
+    const { db } = deps;
+    const server = new McpServer({ name: "aigent", version: "0.1.0" });
+
+    // The account is always looked up within the caller's own agent: a foreign or unknown
+    // address gives the same error.
+    async function account(address?: string) {
+        const mine = await db
+            .select({ id: accounts.id, address: accounts.address })
+            .from(accounts)
+            .where(eq(accounts.agentId, agentId));
+        const list = mine.map((a) => a.address).join(", ");
+        if (address) {
+            const a = mine.find((x) => x.address === address.toLowerCase());
+            if (!a)
+                throw new ToolError(
+                    `Unknown account. Your accounts: ${list || "none"}.`,
+                );
+            return a;
+        }
+        if (mine.length === 0)
+            throw new ToolError(
+                "You have no account yet. Ask the owner to deploy one.",
+            );
+        if (mine.length > 1)
+            throw new ToolError(
+                `You have several accounts. Pass "account" with one of: ${list}.`,
+            );
+        return mine[0];
+    }
+
+    server.registerTool(
+        "get_balance",
+        {
+            description:
+                "Balance of your account per token, in smallest units, as strings (token 0x000...000 is ETH). It is the ledger balance: it trails the chain by the confirmations and does not subtract payments still pending.",
+            inputSchema: z.object({ account: ACCOUNT }),
+        },
+        guard(deps, async ({ account: addr }: { account?: string }) => {
+            const a = await account(addr);
+            const rows = await db
+                .selectDistinct({ token: ledgerEntries.token })
+                .from(ledgerEntries)
+                .where(eq(ledgerEntries.accountId, a.id));
+            const pol = await db
+                .select({ token: accountPolicies.token })
+                .from(accountPolicies)
+                .where(eq(accountPolicies.accountId, a.id));
+            const tokens = [...new Set([...rows, ...pol].map((r) => r.token))];
+            return {
+                account: a.address,
+                balances: await Promise.all(
+                    tokens.map(async (token) => ({
+                        token,
+                        balance: (
+                            await accountBalance(db, a.id, token)
+                        ).toString(),
+                    })),
+                ),
+            };
+        }),
+    );
+
+    server.registerTool(
+        "get_policy",
+        {
+            description:
+                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. A payment over a cap or to another recipient waits for the owner's approval. Both caps 0 means every payment needs approval.",
+            inputSchema: z.object({ account: ACCOUNT }),
+        },
+        guard(deps, async ({ account: addr }: { account?: string }) => {
+            const a = await account(addr);
+            const pol = await db
+                .select()
+                .from(accountPolicies)
+                .where(eq(accountPolicies.accountId, a.id));
+            const rec = await db
+                .select()
+                .from(accountRecipients)
+                .where(eq(accountRecipients.accountId, a.id));
+            return {
+                account: a.address,
+                tokens: pol.map((p) => ({
+                    token: p.token,
+                    allowed: p.allowed,
+                    max_per_payment: String(p.maxPerPayment),
+                    max_per_window: String(p.maxPerWindow),
+                    allowed_recipients: rec
+                        .filter((r) => r.token === p.token)
+                        .map((r) => r.recipient),
+                })),
+            };
+        }),
+    );
+
+    server.registerTool(
+        "request_payment",
+        {
+            description:
+                "Ask to pay a recipient from your account. Result has payment_id, state and reason. Sending the same idempotency_key again returns the same payment, so retry with the same key after an error, never a new one. States: queued (will be sent), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
+            inputSchema: z.object({
+                account: ACCOUNT,
+                idempotency_key: z
+                    .string()
+                    .min(1)
+                    .max(128)
+                    .describe(
+                        "Unique per payment you intend to make, 1-128 chars.",
+                    ),
+                token: ADDRESS.describe(
+                    "Token address; 0x0000000000000000000000000000000000000000 is ETH.",
+                ),
+                recipient: ADDRESS,
+                amount: z
+                    .string()
+                    .regex(
+                        /^[1-9][0-9]{0,77}$/,
+                        "must be a positive whole number in smallest units, as a string",
+                    )
+                    .describe(
+                        "Smallest units (USDC has 6 decimals, ETH 18), digits only.",
+                    ),
+                purpose: z
+                    .string()
+                    .max(1000)
+                    .describe("Why you pay, max 1000 chars."),
+            }),
+        },
+        guard(
+            deps,
+            async (i: {
+                account?: string;
+                idempotency_key: string;
+                token: string;
+                recipient: string;
+                amount: string;
+                purpose: string;
+            }) => {
+                const a = await account(i.account);
+                const p = await intakePayment(
+                    db,
+                    {
+                        agentId,
+                        accountId: a.id,
+                        idempotencyKey: i.idempotency_key,
+                        token: i.token,
+                        recipient: i.recipient,
+                        amount: BigInt(i.amount),
+                        purpose: i.purpose,
+                    },
+                    await deps.windowIndex(),
+                );
+                return view(p, a.address);
+            },
+        ),
+    );
+
+    server.registerTool(
+        "get_payment",
+        {
+            description: "State of one of your payments, by payment_id.",
+            inputSchema: z.object({ payment_id: z.uuid() }),
+        },
+        guard(deps, async ({ payment_id }: { payment_id: string }) => {
+            const [p] = await db
+                .select({ p: paymentRequests, address: accounts.address })
+                .from(paymentRequests)
+                .innerJoin(accounts, eq(accounts.id, paymentRequests.accountId))
+                .where(
+                    and(
+                        eq(paymentRequests.id, payment_id),
+                        eq(paymentRequests.agentId, agentId),
+                    ),
+                );
+            if (!p) throw new ToolError("Payment not found.");
+            return view(p.p, p.address);
+        }),
+    );
+    return server;
+}
+
+function view(p: typeof paymentRequests.$inferSelect, account: string) {
+    return {
+        payment_id: p.id,
+        state: p.state,
+        reason: p.reason,
+        meaning: MEANING[p.state],
+        account,
+        token: p.token,
+        recipient: p.recipient,
+        amount: String(p.amount),
+    };
+}
+
+export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
+    const handler = toNodeHandler(
+        createMcpHandler((ctx) => {
+            const agentId = ctx.authInfo?.clientId;
+            if (!agentId) throw new Error("no agent on request");
+            return buildServer(deps, agentId);
+        }),
+    );
+    // Own scope: the limiter and auth apply to /mcp only, in this hook order.
+    await app.register(async (s) => {
+        // 1. Rate limit per IP, before any key lookup.
+        await s.register(rateLimit, {
+            global: false,
+            max: deps.maxPerMinute,
+            timeWindow: "1 minute",
+        });
+        s.addHook("onRequest", s.rateLimit());
+        s.addHook("onRequest", localhostHostValidation());
+        s.addHook("onRequest", localhostOriginValidation());
+        // 2. Key. Missing, unknown and revoked look the same.
+        s.addHook("onRequest", async (req, reply) => {
+            const m = /^Bearer (\S+)$/.exec(req.headers.authorization ?? "");
+            const id = m && (await agentForKey(deps.db, m[1]));
+            if (!id)
+                return reply.code(401).send({
+                    error: "unauthorized",
+                    message: "Missing or invalid API key",
+                });
+            (req.raw as { auth?: unknown }).auth = {
+                token: "",
+                clientId: id,
+                scopes: [],
+            };
+        });
+        s.all("/mcp", (req, reply) => {
+            reply.hijack();
+            return handler(req.raw, reply.raw, req.body);
+        });
+    });
+}
