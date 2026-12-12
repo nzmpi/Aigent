@@ -29,6 +29,8 @@ const schema = z.object({
     INTENT_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
     // Requests stuck in `received` this long are finished by the sweep.
     RECEIVED_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
+    // MCP server (M4): requests per minute per IP, checked before the API key.
+    MCP_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(120),
     LLM_BASE_URL: z.url().default("http://127.0.0.1:11434/v1"),
     // Set by the M4 benchmark.
     LLM_MODEL: z.string().optional(),
