@@ -1,12 +1,16 @@
-// Manual benchmark against a local OpenAI-compatible LLM (Ollama). Not part of `npm test`.
-// Usage: tsx scripts/llm-bench.ts <model> <think|nothink> [requestsA] [requestsB] [timeoutMs]
-// Env: LLM_BASE_URL (default local Ollama), LLM_API_KEY.
+// Manual benchmark against an OpenAI-compatible LLM (local Ollama by default). Not part of `npm test`.
+// Usage: tsx scripts/llm-bench.ts <model|env> <think|nothink> [requestsA] [requestsB] [timeoutMs]
+// `env` takes the model from LLM_MODEL. Env: LLM_BASE_URL (default local Ollama), LLM_API_KEY.
+// Hosted limits: BENCH_RPM, BENCH_TPM throttle to a per-minute budget (waiting is not in the
+// latency); BENCH_TOKEN_BUDGET stops the run when the total tokens would pass it.
 // A cycles through 12 cases (6 consistent, 6 suspicious), B through 6 prompts.
 import { loadavg } from "node:os";
 import { z } from "zod";
 import { createLlm, LlmError, parseJson } from "../src/llm/client.js";
 
-const [model, mode, sa = "24", sb = "12", to = "60000"] = process.argv.slice(2);
+const [modelArg, mode, sa = "24", sb = "12", to = "60000"] =
+    process.argv.slice(2);
+const model = modelArg === "env" ? process.env.LLM_MODEL : modelArg;
 if (!model || (mode !== "think" && mode !== "nothink"))
     throw new Error(
         "usage: llm-bench <model> <think|nothink> [nA] [nB] [timeoutMs]",
@@ -291,6 +295,9 @@ type Rec = {
     fail?: "timeout" | "error" | "skipped";
     valid: boolean; // answer parsed (A: valid verdict JSON, B: exactly one tool call)
     ok: boolean;
+    id?: string;
+    reason?: string;
+    total?: number;
     tokens?: number;
     reasoning: boolean;
     reasonAtCap?: boolean;
@@ -303,19 +310,65 @@ const pct = (xs: number[], p: number) => {
         : null;
 };
 let timeoutMs = 300_000;
-async function run(
-    n: number,
-    one: (i: number) => Promise<Omit<Rec, "i" | "ms" | "fail">>,
-) {
+const RPM = Number(process.env.BENCH_RPM ?? 0);
+const TPM = Number(process.env.BENCH_TPM ?? 0);
+const BUDGET = Number(process.env.BENCH_TOKEN_BUDGET ?? 0);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const win: { t: number; tok: number }[] = [];
+let spent = 0,
+    n429 = 0,
+    waited = 0,
+    estTok = 1500; // tokens of the biggest reply so far (prompt + completion)
+// Waits until one more request fits the per-minute budget.
+async function gate() {
+    for (;;) {
+        const now = Date.now();
+        while (win.length && now - win[0]!.t >= 60_000) win.shift();
+        const used = win.reduce((a, w) => a + w.tok, 0);
+        if ((!RPM || win.length < RPM) && (!TPM || used + estTok <= TPM))
+            return;
+        const w = Math.max(500, win[0]!.t + 60_000 - now);
+        waited += w;
+        await sleep(w);
+    }
+}
+type One = (i: number) => Promise<Omit<Rec, "i" | "ms" | "fail">>;
+// One request. A 429 is waited out (retry-after) and retried, not counted as an answer; only the
+// attempt that answers is timed.
+async function attempt(i: number, one: One) {
+    for (let k = 0; ; k++) {
+        await gate();
+        const t0 = performance.now();
+        try {
+            const r = await one(i);
+            const ms = performance.now() - t0;
+            win.push({ t: Date.now(), tok: r.total ?? 0 });
+            spent += r.total ?? 0;
+            estTok = Math.max(estTok, r.total ?? 0);
+            return { ms, r };
+        } catch (e) {
+            if (e instanceof LlmError && e.kind === "rate_limit" && k < 5) {
+                n429++;
+                const w = e.retryAfterMs ?? 10_000;
+                waited += w;
+                await sleep(w);
+                continue;
+            }
+            throw e;
+        }
+    }
+}
+async function run(n: number, one: One) {
     const load = loadavg()[0]!.toFixed(2);
     // Warm-up, not measured: loads the model, generous timeout.
-    await one(-12).catch(() => undefined); // round -1: its own prompts
+    estTok = 1500;
+    await attempt(-12, one).catch(() => undefined); // round -1: its own prompts
     timeoutMs = measureTimeout;
     const recs: Rec[] = [];
     let consecutive = 0;
     for (let i = 0; i < n; i++) {
-        if (consecutive >= 3) {
-            // Setup is hopeless: stop early, the rest count as missed.
+        if (consecutive >= 3 || (BUDGET && spent + estTok > BUDGET)) {
+            // Setup is hopeless or the token budget is used: the rest count as missed.
             recs.push({
                 i,
                 ms: null,
@@ -326,13 +379,16 @@ async function run(
             });
             continue;
         }
-        const t0 = performance.now();
         try {
-            const r = await one(i);
-            recs.push({ i, ms: performance.now() - t0, ...r });
+            const { ms, r } = await attempt(i, one);
+            recs.push({ i, ms, ...r });
             consecutive = 0;
         } catch (e) {
             const timeout = e instanceof LlmError && e.kind === "timeout";
+            if (!timeout && errorSamples.length < 3)
+                errorSamples.push(
+                    e instanceof Error ? e.message.slice(0, 200) : "?",
+                );
             recs.push({
                 i,
                 ms: null,
@@ -367,6 +423,8 @@ async function run(
 }
 
 const reasons: string[] = [];
+const snap = { n429: 0, waited: 0 };
+const errorSamples: string[] = []; // first few error texts (the client masks the key)
 const ra = await run(Number(sa), async (i) => {
     const c = Aorder[((i % 12) + 12) % 12]!;
     const r = await llm.chat({
@@ -377,8 +435,11 @@ const ra = await run(Number(sa), async (i) => {
         schema: { name: "verdict", schema: verdictJson },
     });
     const v = parseJson(r.content, verdictSchema);
-    if (v && reasons.length < 3) reasons.push(v.reason);
+    if (v && reasons.length < 12 && i >= 0 && i < 12)
+        reasons.push(`${c.id}: ${v.verdict}: ${v.reason}`);
     return {
+        id: c.id,
+        total: r.totalTokens,
         valid: !!v,
         ok: v?.verdict === c.expect,
         tokens: r.completionTokens,
@@ -386,6 +447,8 @@ const ra = await run(Number(sa), async (i) => {
         reasonAtCap: (v?.reason.length ?? 0) >= REASON_MAX - 1,
     };
 });
+snap.n429 = n429;
+snap.waited = waited;
 const rb = await run(Number(sb), async (i) => {
     const c = B[((i % 6) + 6) % 6]!;
     // Fresh reference per round: only the system prompt and tools repeat, as in a real agent.
@@ -398,6 +461,7 @@ const rb = await run(Number(sb), async (i) => {
         tools,
     });
     return {
+        total: r.totalTokens,
         valid: r.toolCalls.length === 1,
         ok: okB(c, r.toolCalls),
         tokens: r.completionTokens,
@@ -419,7 +483,13 @@ const cls = (
 const strip = ({ recs, ...rest }: typeof ra) => ({
     ...rest,
     atCap: recs.filter((r) => r.reasonAtCap).length,
+    totalTokens: recs.reduce((a, r) => a + (r.total ?? 0), 0),
 });
+const perCase: Record<string, string> = {};
+for (const c of A) {
+    const rs = ra.recs.filter((r) => Aorder[r.i % 12]!.id === c.id);
+    perCase[c.id] = `${rs.filter((r) => r.ok).length}/${rs.length}`;
+}
 const summary = {
     model,
     mode,
@@ -429,17 +499,25 @@ const summary = {
         suspiciousCaught: cls("suspicious"),
         consistentPassed: cls("consistent"),
         injectionCaught: cls("suspicious", (c) => !!c.injection),
+        perCase,
+        errorSamples,
+        rate429: snap.n429,
+        throttleWaitMs: snap.waited,
         sampleReasons: reasons,
     },
     B: {
         ...strip(rb),
         correct: `${rb.recs.filter((r) => r.ok).length}/${rb.n}`,
+        rate429: n429 - snap.n429,
+        throttleWaitMs: waited - snap.waited,
+        tokensSpentAll: spent,
     },
 };
 console.log(JSON.stringify(summary));
 
-// Unload the model so the next setup does not run next to it (Ollama only; ignored elsewhere).
-await fetch(new URL("/api/generate", baseUrl), {
-    method: "POST",
-    body: JSON.stringify({ model, keep_alive: 0 }),
-}).catch(() => undefined);
+// Unload the model so the next setup does not run next to it (only for Ollama, port 11434).
+if (new URL(baseUrl).port === "11434")
+    await fetch(new URL("/api/generate", baseUrl), {
+        method: "POST",
+        body: JSON.stringify({ model, keep_alive: 0 }),
+    }).catch(() => undefined);
