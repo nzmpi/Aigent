@@ -94,7 +94,7 @@ async function loadPolicy(
 export async function intakePayment(
     db: Database,
     input: PaymentInput,
-    windowIndex: bigint,
+    windowIndex: bigint | (() => Promise<bigint>),
 ) {
     const i = validate(input);
     const [acct] = await db
@@ -163,7 +163,19 @@ export async function intakePayment(
         // A request left in received with no replay is finished by sweepReceived.
         if (row.state !== "received") return row;
     }
-    return finishReceived(db, row, windowIndex);
+    // A function is called only now, so replaying a decided request needs no chain node.
+    let w: bigint;
+    if (typeof windowIndex === "function") {
+        try {
+            w = await windowIndex();
+        } catch (e) {
+            // The row is saved: return it as `received`. The caller retries with the same key, or
+            // sweepReceived finishes it. Only this failure is caught here.
+            console.error("intake: window index failed", e);
+            return row;
+        }
+    } else w = windowIndex;
+    return finishReceived(db, row, w);
 }
 
 type Payment = typeof paymentRequests.$inferSelect;

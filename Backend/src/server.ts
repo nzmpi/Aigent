@@ -1,7 +1,22 @@
 import { buildApp } from "./app.js";
 import { config } from "./config.js";
+import type { McpDeps } from "./mcp.js";
 
-const app = buildApp();
+// MCP server (M4): needs the database and the chain (window index from the latest block).
+let mcp: McpDeps | undefined;
+if (config.DATABASE_URL) {
+    const [{ db }, { getClient }] = await Promise.all([
+        import("./db/index.js"),
+        import("./chain/client.js"),
+    ]);
+    mcp = {
+        db,
+        windowIndex: async () =>
+            (await getClient().getBlock()).timestamp / 86_400n,
+        maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
+    };
+}
+const app = buildApp(mcp);
 await app.listen({ port: config.PORT, host: config.HOST });
 
 if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {

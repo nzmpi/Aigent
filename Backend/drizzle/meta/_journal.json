@@ -36,6 +36,13 @@
       "when": 1796995809865,
       "tag": "0004_executor",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1797079510350,
+      "tag": "0005_mcp_api_key",
+      "breakpoints": true
     }
   ]
 }

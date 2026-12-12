@@ -31,6 +31,8 @@ export const agents = pgTable("agents", {
     name: text("name").notNull(),
     // The only owner whose AccountCreated the watcher records for this agent. Null = none recorded.
     owner: text("owner"),
+    // sha256 hex of the agent's MCP API key (D10). One key per agent; null = no key (revoked).
+    apiKeyHash: text("api_key_hash").unique(),
     createdAt: createdAt(),
 });
 
