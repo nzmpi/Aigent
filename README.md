@@ -31,6 +31,11 @@ Stop: `docker compose down` (add `-v` to wipe the DB).
 
 `.env` files stay local. Never commit them.
 
+## MCP server
+
+The backend serves MCP (Streamable HTTP, stateless) at `POST http://127.0.0.1:3000/mcp`, with `Authorization: Bearer <agent key>`. Create an agent and its key (printed once; a new key replaces the old one): `cd Backend && npm run agent-key -- <agentId 0x+64hex> <name> <owner address>`.
+Revoke a key by clearing it: `update agents set api_key_hash = null where agent_id = '<agentId>';`. Limit: `MCP_RATE_LIMIT_PER_MINUTE` per IP.
+
 ## Deploy to local anvil
 
 After `docker compose up -d`. Keys are anvil's public default dev accounts (see `docker compose logs anvil`); never use real keys.

@@ -2,6 +2,10 @@
 // every tool, idempotency, approval, and isolation between agents. Needs DATABASE_URL.
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { request } from "node:http";
+import { Pool } from "pg";
+import { drizzle } from "drizzle-orm/node-postgres";
+import { eq } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
@@ -19,10 +23,12 @@ const mcp = (maxPerMinute: number) => ({
     db,
     windowIndex: async () => W,
     maxPerMinute,
-    log: { error: (o: unknown, m: string) => console.error(m, o) },
 });
-const start = async (max: number) => {
-    const app = buildApp(mcp(max));
+const start = async (
+    max: number,
+    deps: Partial<ReturnType<typeof mcp>> = {},
+) => {
+    const app = buildApp({ ...mcp(max), ...deps });
     await app.listen({ port: 0, host: "127.0.0.1" });
     const port = (app.server.address() as { port: number }).port;
     return { app, url: new URL(`http://127.0.0.1:${port}/mcp`) };
@@ -155,12 +161,28 @@ try {
             ),
         "get_balance reads the ledger as strings",
     );
+    // A second token with its own recipient: it must not show under USDC.
+    const T2 = "0x" + "44".repeat(20);
+    await db.insert(s.accountPolicies).values({
+        accountId: A.accts[0].id,
+        token: T2,
+        allowed: true,
+        maxPerPayment: "7",
+        maxPerWindow: "8",
+    });
+    await db
+        .insert(s.accountRecipients)
+        .values({ accountId: A.accts[0].id, token: T2, recipient: X });
     const pol = await call(a, "get_policy", {});
+    const pu = pol.data.tokens.find((t: { token: string }) => t.token === USDC);
+    const p2 = pol.data.tokens.find((t: { token: string }) => t.token === T2);
     ok(
-        pol.data.tokens[0].max_per_payment === "100" &&
-            pol.data.tokens[0].allowed_recipients[0] === R &&
-            !("hard_ceiling" in pol.data.tokens[0]),
-        "get_policy",
+        pu.max_per_payment === "100" &&
+            pu.max_per_window === "250" &&
+            pu.allowed_recipients.join() === R &&
+            p2.allowed_recipients.join() === X &&
+            !("hard_ceiling" in pu),
+        "get_policy: per-token caps and recipients",
     );
 
     // request_payment: queued, idempotent repeat, over cap -> awaiting_approval.
@@ -174,8 +196,16 @@ try {
     });
     const p1 = await call(a, "request_payment", pay());
     ok(p1.data.state === "queued" && p1.data.amount === "50", "queued");
-    const p2 = await call(a, "request_payment", pay());
-    ok(p2.data.payment_id === p1.data.payment_id, "same key, same payment");
+    const p2r = await call(a, "request_payment", pay());
+    ok(p2r.data.payment_id === p1.data.payment_id, "same key, same payment");
+    const [stored] = await db
+        .select()
+        .from(s.paymentRequests)
+        .where(eq(s.paymentRequests.id, p1.data.payment_id));
+    ok(
+        stored.windowIndex === W && stored.purpose === "test",
+        "stored window index and purpose",
+    );
     const p3 = await call(a, "request_payment", pay({ amount: "51" }));
     ok(
         p3.err && p3.text.includes("different request"),
@@ -221,6 +251,8 @@ try {
         ["empty key", { idempotency_key: "" }],
         ["long purpose", { purpose: "x".repeat(1001) }],
         ["bad account", { account: "nope" }],
+        ["NUL in key", { idempotency_key: "a\0b" }],
+        ["NUL in purpose", { purpose: "a\0b" }],
     ] as const) {
         const r = await call(
             a,
@@ -228,6 +260,8 @@ try {
             pay({ idempotency_key: "bad", ...o }),
         );
         ok(r.err, "rejected: " + label);
+        if (label.startsWith("NUL"))
+            ok(r.text.includes("NUL"), "NUL named in the error");
     }
     ok(
         (await call(a, "get_payment", { payment_id: "x" })).err,
@@ -294,6 +328,124 @@ try {
         ),
         "B sees only its own balance",
     );
+
+    // Host and Origin checks (DNS rebinding): 403 before the key is looked at.
+    const rawHost = () =>
+        new Promise<number>((res, rej) => {
+            const q = request(
+                url,
+                {
+                    method: "POST",
+                    headers: {
+                        host: "evil.example",
+                        authorization: `Bearer ${A.key}`,
+                        "content-type": "application/json",
+                    },
+                },
+                (r) => (r.resume(), res(r.statusCode!)),
+            );
+            q.on("error", rej);
+            q.end("{}");
+        });
+    ok((await rawHost()) === 403, "foreign Host: 403");
+    ok(
+        (
+            await fetch(url, {
+                method: "POST",
+                headers: {
+                    origin: "http://evil.example",
+                    authorization: `Bearer ${A.key}`,
+                    "content-type": "application/json",
+                },
+                body: "{}",
+            })
+        ).status === 403,
+        "foreign Origin: 403",
+    );
+
+    // A JSON-RPC batch is refused and creates nothing.
+    const n0 = (await db.select().from(s.paymentRequests)).length;
+    const batch = await fetch(url, {
+        method: "POST",
+        headers: {
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${A.key}`,
+        },
+        body: JSON.stringify(
+            [1, 2].map((i) => ({
+                jsonrpc: "2.0",
+                id: i,
+                method: "tools/call",
+                params: {
+                    name: "request_payment",
+                    arguments: pay({ idempotency_key: "batch" + i }),
+                },
+            })),
+        ),
+    });
+    ok(
+        batch.status === 400 &&
+            (await db.select().from(s.paymentRequests)).length === n0,
+        "batch: 400, no payment",
+    );
+
+    // Chain node down: a replay needs no window index; a new request gets a generic error.
+    const down = await start(10_000, {
+        windowIndex: async () => {
+            throw new Error("secret node failure");
+        },
+    });
+    try {
+        const c2 = new Client({ name: "check", version: "1.0.0" });
+        await c2.connect(
+            new StreamableHTTPClientTransport(down.url, {
+                requestInit: { headers: { Authorization: `Bearer ${A.key}` } },
+            }),
+        );
+        clients.push(c2);
+        const rep = await call(c2, "request_payment", pay());
+        ok(
+            rep.data?.payment_id === p1.data.payment_id,
+            "node down: replay works",
+        );
+        const nw = await call(
+            c2,
+            "request_payment",
+            pay({ idempotency_key: "nd" }),
+        );
+        ok(
+            nw.err && nw.text === "Internal error. Try again later.",
+            "node down: new request gets a generic error",
+        );
+    } finally {
+        await down.app.close();
+    }
+
+    // DB down: a made-up key gets a generic 500, not the failed SQL.
+    const brokenPool = new Pool({
+        connectionString: "postgres://x:x@127.0.0.1:1/x",
+    });
+    brokenPool.on("error", () => {});
+    const broken = await start(10_000, { db: drizzle({ client: brokenPool }) });
+    try {
+        const r = await fetch(broken.url, {
+            method: "POST",
+            headers: {
+                authorization: "Bearer made-up",
+                "content-type": "application/json",
+            },
+            body: "{}",
+        });
+        const body = await r.text();
+        ok(
+            r.status === 500 && !/agents|select|query|ECONN/i.test(body),
+            "DB down: generic 500",
+        );
+    } finally {
+        await broken.app.close();
+        await brokenPool.end().catch(() => {});
+    }
 
     // Rate limit: before the key lookup (bad keys count), and applies to valid keys too.
     const lim = await start(5);

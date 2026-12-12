@@ -94,7 +94,7 @@ async function loadPolicy(
 export async function intakePayment(
     db: Database,
     input: PaymentInput,
-    windowIndex: bigint,
+    windowIndex: bigint | (() => Promise<bigint>),
 ) {
     const i = validate(input);
     const [acct] = await db
@@ -163,7 +163,12 @@ export async function intakePayment(
         // A request left in received with no replay is finished by sweepReceived.
         if (row.state !== "received") return row;
     }
-    return finishReceived(db, row, windowIndex);
+    // A function is called only now, so replaying a decided request needs no chain node.
+    return finishReceived(
+        db,
+        row,
+        typeof windowIndex === "function" ? await windowIndex() : windowIndex,
+    );
 }
 
 type Payment = typeof paymentRequests.$inferSelect;

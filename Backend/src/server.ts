@@ -14,7 +14,6 @@ if (config.DATABASE_URL) {
         windowIndex: async () =>
             (await getClient().getBlock()).timestamp / 86_400n,
         maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
-        log: { error: (o, m) => console.error(m, o) },
     };
 }
 const app = buildApp(mcp);

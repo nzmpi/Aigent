@@ -1,5 +1,5 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
-import type { FastifyInstance } from "fastify";
+import { and, eq } from "drizzle-orm";
+import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import {
     localhostHostValidation,
@@ -23,9 +23,9 @@ import { accountBalance } from "./services/ledger.js";
 export interface McpDeps {
     db: Database;
     // Fixed window index = latest block.timestamp / 1 days (D5).
+    // Called only when a new request must be reserved: replaying a payment needs no node.
     windowIndex: () => Promise<bigint>;
     maxPerMinute: number;
-    log: { error: (o: unknown, m: string) => void };
 }
 
 const ADDRESS = z
@@ -34,6 +34,9 @@ const ADDRESS = z
 const ACCOUNT = ADDRESS.optional().describe(
     "Your account address. Optional when you have exactly one account.",
 );
+
+// Postgres text cannot hold NUL.
+const NO_NUL = /^[^\0]*$/;
 
 class ToolError extends Error {}
 const text = (v: unknown) => ({
@@ -58,20 +61,20 @@ const MEANING: Record<string, string> = {
 };
 
 // Never leaks internals: only AppError and ToolError messages reach the model.
-function guard<A>(deps: McpDeps, f: (a: A) => Promise<unknown>) {
+function guard<A>(log: FastifyBaseLogger, f: (a: A) => Promise<unknown>) {
     return async (a: A) => {
         try {
             return text(await f(a));
         } catch (e) {
             if (e instanceof ToolError || e instanceof AppError)
                 return fail(e.message);
-            deps.log.error({ err: e }, "mcp tool failed");
+            log.error({ err: e }, "mcp tool failed");
             return fail("Internal error. Try again later.");
         }
     };
 }
 
-function buildServer(deps: McpDeps, agentId: string) {
+function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
     const { db } = deps;
     const server = new McpServer({ name: "aigent", version: "0.1.0" });
 
@@ -109,7 +112,7 @@ function buildServer(deps: McpDeps, agentId: string) {
                 "Balance of your account per token, in smallest units, as strings (token 0x000...000 is ETH). It is the ledger balance: it trails the chain by the confirmations and does not subtract payments still pending.",
             inputSchema: z.object({ account: ACCOUNT }),
         },
-        guard(deps, async ({ account: addr }: { account?: string }) => {
+        guard(log, async ({ account: addr }: { account?: string }) => {
             const a = await account(addr);
             const rows = await db
                 .selectDistinct({ token: ledgerEntries.token })
@@ -138,10 +141,10 @@ function buildServer(deps: McpDeps, agentId: string) {
         "get_policy",
         {
             description:
-                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. A payment over a cap or to another recipient waits for the owner's approval. Both caps 0 means every payment needs approval.",
+                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. A payment over a cap or to another recipient waits for the owner's approval. A payment far over the cap can be refused outright. Both caps 0 means every payment needs approval.",
             inputSchema: z.object({ account: ACCOUNT }),
         },
-        guard(deps, async ({ account: addr }: { account?: string }) => {
+        guard(log, async ({ account: addr }: { account?: string }) => {
             const a = await account(addr);
             const pol = await db
                 .select()
@@ -170,13 +173,14 @@ function buildServer(deps: McpDeps, agentId: string) {
         "request_payment",
         {
             description:
-                "Ask to pay a recipient from your account. Result has payment_id, state and reason. Sending the same idempotency_key again returns the same payment, so retry with the same key after an error, never a new one. States: queued (will be sent), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
+                "Ask to pay a recipient from your account. Result has payment_id, state and reason. After an error, retry with the same idempotency_key and exactly the same arguments, including purpose: it returns the same payment. If you get 'Idempotency key reused', the first payment exists: do not use a new key. States: queued (will be sent), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
             inputSchema: z.object({
                 account: ACCOUNT,
                 idempotency_key: z
                     .string()
                     .min(1)
                     .max(128)
+                    .regex(NO_NUL, "must not contain NUL")
                     .describe(
                         "Unique per payment you intend to make, 1-128 chars.",
                     ),
@@ -196,11 +200,12 @@ function buildServer(deps: McpDeps, agentId: string) {
                 purpose: z
                     .string()
                     .max(1000)
+                    .regex(NO_NUL, "must not contain NUL")
                     .describe("Why you pay, max 1000 chars."),
             }),
         },
         guard(
-            deps,
+            log,
             async (i: {
                 account?: string;
                 idempotency_key: string;
@@ -221,7 +226,7 @@ function buildServer(deps: McpDeps, agentId: string) {
                         amount: BigInt(i.amount),
                         purpose: i.purpose,
                     },
-                    await deps.windowIndex(),
+                    deps.windowIndex,
                 );
                 return view(p, a.address);
             },
@@ -234,7 +239,7 @@ function buildServer(deps: McpDeps, agentId: string) {
             description: "State of one of your payments, by payment_id.",
             inputSchema: z.object({ payment_id: z.uuid() }),
         },
-        guard(deps, async ({ payment_id }: { payment_id: string }) => {
+        guard(log, async ({ payment_id }: { payment_id: string }) => {
             const [p] = await db
                 .select({ p: paymentRequests, address: accounts.address })
                 .from(paymentRequests)
@@ -267,14 +272,32 @@ function view(p: typeof paymentRequests.$inferSelect, account: string) {
 
 export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
     const handler = toNodeHandler(
-        createMcpHandler((ctx) => {
-            const agentId = ctx.authInfo?.clientId;
-            if (!agentId) throw new Error("no agent on request");
-            return buildServer(deps, agentId);
-        }),
+        createMcpHandler(
+            (ctx) => {
+                const agentId = ctx.authInfo?.clientId;
+                if (!agentId) throw new Error("no agent on request");
+                return buildServer(deps, agentId, app.log);
+            },
+            // The tool list never changes: no long-lived listen streams.
+            { maxSubscriptions: 0 },
+        ),
     );
     // Own scope: the limiter and auth apply to /mcp only, in this hook order.
     await app.register(async (s) => {
+        // Client errors (429, 400, 413) pass through; anything else is logged and answered generically.
+        s.setErrorHandler(
+            (err: Error & { statusCode?: number }, req, reply) => {
+                const status = err.statusCode ?? 500;
+                if (status >= 400 && status < 500)
+                    return reply
+                        .code(status)
+                        .send({ error: "bad_request", message: err.message });
+                req.log.error({ err }, "mcp request failed");
+                return reply
+                    .code(500)
+                    .send({ error: "internal", message: "Internal error" });
+            },
+        );
         // 1. Rate limit per IP, before any key lookup.
         await s.register(rateLimit, {
             global: false,
@@ -300,6 +323,12 @@ export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
             };
         });
         s.all("/mcp", (req, reply) => {
+            // A batch would carry many calls for one rate-limit hit.
+            if (Array.isArray(req.body))
+                return reply.code(400).send({
+                    error: "bad_request",
+                    message: "Batch requests are not supported",
+                });
             reply.hijack();
             return handler(req.raw, reply.raw, req.body);
         });
