@@ -30,7 +30,7 @@ const server = createServer((req, res) => {
         }
         if (mode.startsWith("429")) {
             // Like a hosted limit text: echoes the credentials and the organization id.
-            const text = `slow down ${req.headers.authorization} in organization \`org_EXAMPLE\``;
+            const text = `slow down ${req.headers.authorization} in organization \`org_EXAMPLE-cd\` and ORG-EXAMPLE2`;
             const h =
                 mode === "429"
                     ? { "retry-after": "7" }
@@ -189,7 +189,7 @@ ok(
     "429: rate_limit kind and retry-after",
 );
 ok(
-    !e429.message.includes(KEY) && !e429.message.includes("org_EXAMPLE"),
+    !e429.message.includes(KEY) && !/EXAMPLE|-cd/i.test(e429.message),
     "429: key and organization id masked",
 );
 for (const m of ["429none", "429date"]) {

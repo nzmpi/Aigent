@@ -515,7 +515,7 @@ const summary = {
         correct: `${rb.recs.filter((r) => r.ok).length}/${rb.n}`,
         rate429: n429 - snap.n429,
         throttleWaitMs: waited - snap.waited,
-        tokensSpentAll: spent,
+        tokensBudgeted: spent, // failed requests count as estimates
     },
 };
 console.log(JSON.stringify(summary));

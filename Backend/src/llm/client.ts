@@ -94,7 +94,7 @@ export function createLlm(o: LlmOptions) {
     // Also hides organization ids (org_...), which hosted rate-limit texts quote.
     const mask = (t: string) =>
         (apiKey ? t.replaceAll(apiKey, "***") : t).replace(
-            /\borg_\w+/g,
+            /org[_-][\w-]+/gi,
             "org_***",
         );
     return {
