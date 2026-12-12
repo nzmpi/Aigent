@@ -28,6 +28,18 @@ const server = createServer((req, res) => {
             res.writeHead(401).end(`bad key ${req.headers.authorization}`);
             return;
         }
+        if (mode.startsWith("429")) {
+            // Like a hosted limit text: echoes the credentials and the organization id.
+            const text = `slow down ${req.headers.authorization} in organization \`org_EXAMPLE-cd\` and ORG-EXAMPLE2`;
+            const h =
+                mode === "429"
+                    ? { "retry-after": "7" }
+                    : mode === "429date"
+                      ? { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" }
+                      : {};
+            res.writeHead(429, h).end(text);
+            return;
+        }
         if (mode === "html") {
             res.writeHead(200).end("<html>gateway</html>");
             return;
@@ -59,7 +71,7 @@ const server = createServer((req, res) => {
         res.end(
             JSON.stringify({
                 choices: [{ message, finish_reason: "stop" }],
-                usage: { completion_tokens: 7 },
+                usage: { completion_tokens: 7, total_tokens: 40 },
             }),
         );
     });
@@ -127,7 +139,10 @@ ok(
     parseJson(r.content, verdict)?.verdict === "consistent",
     "json-schema reply",
 );
-ok(r.completionTokens === 7 && r.reasoning === "hmm", "usage and reasoning");
+ok(
+    r.completionTokens === 7 && r.totalTokens === 40 && r.reasoning === "hmm",
+    "usage and reasoning",
+);
 
 await llm.chat({ messages: user, thinking: true });
 ok(
@@ -167,6 +182,24 @@ ok(
     (await fails(llm.chat({ messages: user }))).kind === "invalid",
     "200 non-JSON: invalid",
 );
+mode = "429";
+const e429 = await fails(llm.chat({ messages: user }));
+ok(
+    e429.kind === "rate_limit" && e429.retryAfterMs === 7000,
+    "429: rate_limit kind and retry-after",
+);
+ok(
+    !e429.message.includes(KEY) && !/EXAMPLE|-cd/i.test(e429.message),
+    "429: key and organization id masked",
+);
+for (const m of ["429none", "429date"]) {
+    mode = m;
+    const e = await fails(llm.chat({ messages: user }));
+    ok(
+        e.kind === "rate_limit" && e.retryAfterMs === undefined,
+        `429 with ${m === "429none" ? "no" : "a date"} retry-after: no wait given`,
+    );
+}
 mode = "401";
 const e401 = await fails(llm.chat({ messages: user }));
 ok(
