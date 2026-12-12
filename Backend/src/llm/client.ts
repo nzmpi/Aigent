@@ -80,7 +80,10 @@ export class LlmError extends Error {
 export function createLlm(o: LlmOptions) {
     const url = o.baseUrl.replace(/\/+$/, "") + "/chat/completions";
     // Keep the key out of every error text, whatever the server or fetch echoes.
-    const mask = (t: string) => (o.apiKey ? t.replaceAll(o.apiKey, "***") : t);
+    // Trimmed once: fetch strips a trailing line break from the header, so the server would echo
+    // the clean key and a mask looking for the untrimmed one would miss it.
+    const apiKey = o.apiKey?.trim() || undefined;
+    const mask = (t: string) => (apiKey ? t.replaceAll(apiKey, "***") : t);
     return {
         async chat(r: ChatRequest): Promise<ChatResult> {
             const body: Record<string, unknown> = {
@@ -111,8 +114,8 @@ export function createLlm(o: LlmOptions) {
                     method: "POST",
                     headers: {
                         "content-type": "application/json",
-                        ...(o.apiKey
-                            ? { authorization: `Bearer ${o.apiKey}` }
+                        ...(apiKey
+                            ? { authorization: `Bearer ${apiKey}` }
                             : {}),
                     },
                     body: JSON.stringify(body),

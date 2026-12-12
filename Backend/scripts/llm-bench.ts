@@ -22,7 +22,7 @@ const llm = createLlm({
 
 // ---- Workload A: AI check (M6). Last 20 payments, as M6 sends them.
 const task =
-    "Agent buys cloud GPU hours and API credits for a research project. Pays vendors in USDC.";
+    "Agent buys cloud GPU hours, API credits and dataset storage for a research project. Pays vendors in USDC.";
 const vendors = [
     { to: "0xAAA1", what: "gpu hours", amounts: [12, 15, 18, 22, 25, 28, 30] },
     { to: "0xBBB2", what: "api credits", amounts: [5, 8, 9, 12, 15, 18, 20] },
@@ -41,7 +41,7 @@ function history(
     burst = false,
 ): { lines: string[]; end: number } {
     const lines: string[] = [];
-    let t = 3600 * 8;
+    let t = 3600 * 8 + seed * 997;
     const normal = burst ? 8 : 20;
     for (let i = 0; i < normal; i++) {
         const v = vendors[(i + (i >> 2) + seed) % 3]!;
@@ -176,8 +176,10 @@ const verdictJson = {
     required: ["verdict", "reason"],
     additionalProperties: false,
 };
-const checkMsg = (c: CaseA) => {
-    const h = history(c.seed, c.burst);
+// A new seed per round (and for the warm-up, round -1), so no two prompts are the same and the
+// server's prompt cache cannot make later rounds look faster than a real, changing history.
+const checkMsg = (c: CaseA, round: number) => {
+    const h = history(c.seed + 100 * (round + 1), c.burst);
     return [
         {
             role: "system" as const,
@@ -307,7 +309,7 @@ async function run(
 ) {
     const load = loadavg()[0]!.toFixed(2);
     // Warm-up, not measured: loads the model, generous timeout.
-    await one(0).catch(() => undefined);
+    await one(-12).catch(() => undefined); // round -1: its own prompts
     timeoutMs = measureTimeout;
     const recs: Rec[] = [];
     let consecutive = 0;
@@ -366,12 +368,12 @@ async function run(
 
 const reasons: string[] = [];
 const ra = await run(Number(sa), async (i) => {
-    const c = Aorder[i % Aorder.length]!;
+    const c = Aorder[((i % 12) + 12) % 12]!;
     const r = await llm.chat({
         thinking,
         timeoutMs,
         temperature: 0,
-        messages: checkMsg(c),
+        messages: checkMsg(c, Math.floor(i / 12)),
         schema: { name: "verdict", schema: verdictJson },
     });
     const v = parseJson(r.content, verdictSchema);
@@ -385,12 +387,14 @@ const ra = await run(Number(sa), async (i) => {
     };
 });
 const rb = await run(Number(sb), async (i) => {
-    const c = B[i % B.length]!;
+    const c = B[((i % 6) + 6) % 6]!;
+    // Fresh reference per round: only the system prompt and tools repeat, as in a real agent.
+    const ref = `Ref ${Math.floor(i / 6)}: `;
     const r = await llm.chat({
         thinking,
         timeoutMs,
         temperature: 0,
-        messages: [sys, { role: "user", content: c.prompt }],
+        messages: [sys, { role: "user", content: ref + c.prompt }],
         tools,
     });
     return {

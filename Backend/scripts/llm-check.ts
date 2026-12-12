@@ -5,13 +5,17 @@ import { createLlm, LlmError, parseJson } from "../src/llm/client.js";
 import { ok } from "./lib/harness.js";
 
 const KEY = "sekret";
-const seen: { auth?: string; body: unknown }[] = [];
+const seen: { url?: string; auth?: string; body: unknown }[] = [];
 let mode = "ok";
 const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
-        seen.push({ auth: req.headers.authorization, body: JSON.parse(raw) });
+        seen.push({
+            url: req.url,
+            auth: req.headers.authorization,
+            body: JSON.parse(raw),
+        });
         if (mode === "hang") return;
         if (mode === "half") {
             // Headers and half a body, then nothing: the timeout must cover the body read.
@@ -114,6 +118,10 @@ ok(
     }),
     "full request body",
 );
+ok(
+    seen[0]!.url === "/v1/chat/completions",
+    "request path (base URL with trailing slash)",
+);
 ok(seen[0]!.auth === `Bearer ${KEY}`, "api key sent as bearer");
 ok(
     parseJson(r.content, verdict)?.verdict === "consistent",
@@ -177,6 +185,13 @@ ok(
     eHdr.kind === "http" && !eHdr.message.includes("sek\nret"),
     "key masked in fetch error",
 );
+
+const eNl = await fails(
+    createLlm({ baseUrl, model: "m", apiKey: `${KEY}\n` }).chat({
+        messages: user,
+    }),
+);
+ok(!eNl.message.includes(KEY), "key with trailing line break masked");
 
 for (const m of ["hang", "half"]) {
     mode = m;
