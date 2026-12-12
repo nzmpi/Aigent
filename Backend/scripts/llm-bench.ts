@@ -13,8 +13,9 @@ if (!model || (mode !== "think" && mode !== "nothink"))
     );
 const thinking = mode === "think";
 const measureTimeout = Number(to);
+const baseUrl = process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1";
 const llm = createLlm({
-    baseUrl: process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1",
+    baseUrl,
     model,
     apiKey: process.env.LLM_API_KEY,
 });
@@ -432,3 +433,9 @@ const summary = {
     },
 };
 console.log(JSON.stringify(summary));
+
+// Unload the model so the next setup does not run next to it (Ollama only; ignored elsewhere).
+await fetch(new URL("/api/generate", baseUrl), {
+    method: "POST",
+    body: JSON.stringify({ model, keep_alive: 0 }),
+}).catch(() => undefined);
