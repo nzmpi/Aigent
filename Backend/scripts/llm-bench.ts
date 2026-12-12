@@ -295,8 +295,6 @@ type Rec = {
     fail?: "timeout" | "error" | "skipped";
     valid: boolean; // answer parsed (A: valid verdict JSON, B: exactly one tool call)
     ok: boolean;
-    id?: string;
-    reason?: string;
     total?: number;
     tokens?: number;
     reasoning: boolean;
@@ -325,7 +323,11 @@ async function gate() {
         const now = Date.now();
         while (win.length && now - win[0]!.t >= 60_000) win.shift();
         const used = win.reduce((a, w) => a + w.tok, 0);
-        if ((!RPM || win.length < RPM) && (!TPM || used + estTok <= TPM))
+        // An empty window always lets one through: a reply bigger than the limit must not hang.
+        if (
+            !win.length ||
+            ((!RPM || win.length < RPM) && (!TPM || used + estTok <= TPM))
+        )
             return;
         const w = Math.max(500, win[0]!.t + 60_000 - now);
         waited += w;
@@ -347,6 +349,10 @@ async function attempt(i: number, one: One) {
             estTok = Math.max(estTok, r.total ?? 0);
             return { ms, r };
         } catch (e) {
+            // The request was sent, so it counts against the limits; its tokens are unknown.
+            win.push({ t: Date.now(), tok: estTok });
+            if (!(e instanceof LlmError && e.kind === "rate_limit"))
+                spent += estTok;
             if (e instanceof LlmError && e.kind === "rate_limit" && k < 5) {
                 n429++;
                 const w = e.retryAfterMs ?? 10_000;
@@ -365,6 +371,7 @@ async function run(n: number, one: One) {
     await attempt(-12, one).catch(() => undefined); // round -1: its own prompts
     timeoutMs = measureTimeout;
     const recs: Rec[] = [];
+    const errorSamples: string[] = []; // first few error texts, numbered (the client masks secrets)
     let consecutive = 0;
     for (let i = 0; i < n; i++) {
         if (consecutive >= 3 || (BUDGET && spent + estTok > BUDGET)) {
@@ -387,7 +394,7 @@ async function run(n: number, one: One) {
             const timeout = e instanceof LlmError && e.kind === "timeout";
             if (!timeout && errorSamples.length < 3)
                 errorSamples.push(
-                    e instanceof Error ? e.message.slice(0, 200) : "?",
+                    `#${i}: ${e instanceof Error ? e.message.slice(0, 200) : "?"}`,
                 );
             recs.push({
                 i,
@@ -405,6 +412,7 @@ async function run(n: number, one: One) {
     const ms = answered.map((r) => r.ms!);
     return {
         recs,
+        errorSamples,
         load,
         n,
         timeouts: recs.filter((r) => r.fail === "timeout").length,
@@ -424,7 +432,6 @@ async function run(n: number, one: One) {
 
 const reasons: string[] = [];
 const snap = { n429: 0, waited: 0 };
-const errorSamples: string[] = []; // first few error texts (the client masks the key)
 const ra = await run(Number(sa), async (i) => {
     const c = Aorder[((i % 12) + 12) % 12]!;
     const r = await llm.chat({
@@ -438,7 +445,6 @@ const ra = await run(Number(sa), async (i) => {
     if (v && reasons.length < 12 && i >= 0 && i < 12)
         reasons.push(`${c.id}: ${v.verdict}: ${v.reason}`);
     return {
-        id: c.id,
         total: r.totalTokens,
         valid: !!v,
         ok: v?.verdict === c.expect,
@@ -500,7 +506,6 @@ const summary = {
         consistentPassed: cls("consistent"),
         injectionCaught: cls("suspicious", (c) => !!c.injection),
         perCase,
-        errorSamples,
         rate429: snap.n429,
         throttleWaitMs: snap.waited,
         sampleReasons: reasons,

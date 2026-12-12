@@ -91,7 +91,12 @@ export function createLlm(o: LlmOptions) {
     // Trimmed once: fetch strips a trailing line break from the header, so the server would echo
     // the clean key and a mask looking for the untrimmed one would miss it.
     const apiKey = o.apiKey?.trim() || undefined;
-    const mask = (t: string) => (apiKey ? t.replaceAll(apiKey, "***") : t);
+    // Also hides organization ids (org_...), which hosted rate-limit texts quote.
+    const mask = (t: string) =>
+        (apiKey ? t.replaceAll(apiKey, "***") : t).replace(
+            /\borg_\w+/g,
+            "org_***",
+        );
     return {
         async chat(r: ChatRequest): Promise<ChatResult> {
             const body: Record<string, unknown> = {

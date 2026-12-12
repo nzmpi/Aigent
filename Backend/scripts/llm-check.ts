@@ -28,8 +28,16 @@ const server = createServer((req, res) => {
             res.writeHead(401).end(`bad key ${req.headers.authorization}`);
             return;
         }
-        if (mode === "429") {
-            res.writeHead(429, { "retry-after": "7" }).end("slow down");
+        if (mode.startsWith("429")) {
+            // Like a hosted limit text: echoes the credentials and the organization id.
+            const text = `slow down ${req.headers.authorization} in organization \`org_EXAMPLE\``;
+            const h =
+                mode === "429"
+                    ? { "retry-after": "7" }
+                    : mode === "429date"
+                      ? { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" }
+                      : {};
+            res.writeHead(429, h).end(text);
             return;
         }
         if (mode === "html") {
@@ -180,6 +188,18 @@ ok(
     e429.kind === "rate_limit" && e429.retryAfterMs === 7000,
     "429: rate_limit kind and retry-after",
 );
+ok(
+    !e429.message.includes(KEY) && !e429.message.includes("org_EXAMPLE"),
+    "429: key and organization id masked",
+);
+for (const m of ["429none", "429date"]) {
+    mode = m;
+    const e = await fails(llm.chat({ messages: user }));
+    ok(
+        e.kind === "rate_limit" && e.retryAfterMs === undefined,
+        `429 with ${m === "429none" ? "no" : "a date"} retry-after: no wait given`,
+    );
+}
 mode = "401";
 const e401 = await fails(llm.chat({ messages: user }));
 ok(
