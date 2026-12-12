@@ -31,11 +31,11 @@ export type ChatRequest = {
     // false sends reasoning_effort "none". Omitted: the model's default.
     thinking?: boolean;
     timeoutMs?: number;
-    maxTokens?: number;
     temperature?: number;
 };
 
-const toolCall = z.object({
+// Loose: extra fields (e.g. Gemini's thought signature) must survive into the next request.
+const toolCall = z.looseObject({
     id: z.string(),
     type: z.literal("function"),
     function: z.object({ name: z.string(), arguments: z.string() }),
@@ -56,12 +56,7 @@ const response = z.object({
             }),
         )
         .min(1),
-    usage: z
-        .object({
-            completion_tokens: z.number().optional(),
-            prompt_tokens: z.number().optional(),
-        })
-        .optional(),
+    usage: z.object({ completion_tokens: z.number().optional() }).optional(),
 });
 
 export type ChatResult = {
@@ -84,6 +79,8 @@ export class LlmError extends Error {
 
 export function createLlm(o: LlmOptions) {
     const url = o.baseUrl.replace(/\/+$/, "") + "/chat/completions";
+    // Keep the key out of every error text, whatever the server or fetch echoes.
+    const mask = (t: string) => (o.apiKey ? t.replaceAll(o.apiKey, "***") : t);
     return {
         async chat(r: ChatRequest): Promise<ChatResult> {
             const body: Record<string, unknown> = {
@@ -106,7 +103,6 @@ export function createLlm(o: LlmOptions) {
                     },
                 };
             if (r.thinking === false) body.reasoning_effort = "none";
-            if (r.maxTokens) body.max_tokens = r.maxTokens;
             if (r.temperature !== undefined) body.temperature = r.temperature;
 
             let res: Response;
@@ -124,7 +120,7 @@ export function createLlm(o: LlmOptions) {
                 });
                 if (!res.ok)
                     throw new LlmError(
-                        `LLM HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`,
+                        `LLM HTTP ${res.status}: ${mask(await res.text()).slice(0, 200)}`,
                         "http",
                     );
                 const p = response.safeParse(await res.json());
@@ -142,8 +138,10 @@ export function createLlm(o: LlmOptions) {
                 if (e instanceof LlmError) throw e;
                 if (e instanceof Error && e.name === "TimeoutError")
                     throw new LlmError("LLM request timed out", "timeout");
+                if (e instanceof SyntaxError)
+                    throw new LlmError("LLM response is not JSON", "invalid");
                 throw new LlmError(
-                    `LLM request failed: ${e instanceof Error ? e.message : "unknown"}`,
+                    `LLM request failed: ${mask(e instanceof Error ? e.message : "unknown")}`,
                     "http",
                 );
             }

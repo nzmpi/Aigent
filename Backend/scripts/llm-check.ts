@@ -2,49 +2,59 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { z } from "zod";
 import { createLlm, LlmError, parseJson } from "../src/llm/client.js";
-import { ok, rejects } from "./lib/harness.js";
+import { ok } from "./lib/harness.js";
 
-const seen: { auth?: string; body: Record<string, unknown> }[] = [];
+const KEY = "sekret";
+const seen: { auth?: string; body: unknown }[] = [];
 let mode = "ok";
 const server = createServer((req, res) => {
     let raw = "";
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
-        seen.push({
-            auth: req.headers.authorization,
-            body: JSON.parse(raw),
-        });
+        seen.push({ auth: req.headers.authorization, body: JSON.parse(raw) });
         if (mode === "hang") return;
-        if (mode === "500") {
-            res.writeHead(500).end("boom");
+        if (mode === "half") {
+            // Headers and half a body, then nothing: the timeout must cover the body read.
+            res.writeHead(200, { "content-type": "application/json" });
+            res.write('{"choices":[');
             return;
         }
-        const message =
-            mode === "bad"
-                ? { nope: 1 }
-                : mode === "tool"
-                  ? {
-                        content: null,
-                        tool_calls: [
-                            {
-                                id: "c1",
-                                type: "function",
-                                function: {
-                                    name: "get_balance",
-                                    arguments: '{"token":"USDC"}',
-                                },
-                            },
-                        ],
-                    }
-                  : {
-                        content: '{"verdict":"consistent","reason":"fine"}',
-                        reasoning: "hmm",
-                    };
+        if (mode === "401") {
+            // A server that echoes the credentials back.
+            res.writeHead(401).end(`bad key ${req.headers.authorization}`);
+            return;
+        }
+        if (mode === "html") {
+            res.writeHead(200).end("<html>gateway</html>");
+            return;
+        }
         res.writeHead(200, { "content-type": "application/json" });
+        if (mode === "badshape") return void res.end('{"choices":[]}');
+        const message =
+            mode === "tool"
+                ? {
+                      content: null,
+                      tool_calls: [
+                          {
+                              id: "c1",
+                              type: "function",
+                              function: {
+                                  name: "get_balance",
+                                  arguments: '{"token":"USDC"}',
+                              },
+                              extra_content: {
+                                  google: { thought_signature: "sig" },
+                              },
+                          },
+                      ],
+                  }
+                : {
+                      content: '{"verdict":"consistent","reason":"fine"}',
+                      reasoning: "hmm",
+                  };
         res.end(
             JSON.stringify({
-                choices:
-                    mode === "bad" ? [] : [{ message, finish_reason: "stop" }],
+                choices: [{ message, finish_reason: "stop" }],
                 usage: { completion_tokens: 7 },
             }),
         );
@@ -54,56 +64,83 @@ await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1/`;
 const user = [{ role: "user" as const, content: "hi" }];
 
-const llm = createLlm({ baseUrl, model: "m", apiKey: "sekret" });
+const llm = createLlm({ baseUrl, model: "m", apiKey: KEY });
 const verdict = z.object({
     verdict: z.enum(["consistent", "suspicious"]),
     reason: z.string(),
 });
+const schema = {
+    type: "object",
+    properties: { verdict: { type: "string" } },
+    required: ["verdict"],
+};
+const tool = {
+    name: "get_balance",
+    description: "d",
+    parameters: { type: "object", properties: { token: { type: "string" } } },
+};
+const fails = async (p: Promise<unknown>) => {
+    try {
+        await p;
+    } catch (e) {
+        if (e instanceof LlmError) return e;
+        throw e;
+    }
+    throw new Error("FAIL (no error)");
+};
+const same = (a: unknown, b: unknown) =>
+    JSON.stringify(a) === JSON.stringify(b);
+
+// Whole request body, so a dropped or wrong field fails.
 const r = await llm.chat({
     messages: user,
-    schema: { name: "v", schema: { type: "object" } },
+    tools: [tool],
+    schema: { name: "v", schema },
     thinking: false,
+    temperature: 0,
 });
+ok(
+    same(seen[0]!.body, {
+        model: "m",
+        messages: user,
+        stream: false,
+        tools: [{ type: "function", function: tool }],
+        response_format: {
+            type: "json_schema",
+            json_schema: { name: "v", strict: true, schema },
+        },
+        reasoning_effort: "none",
+        temperature: 0,
+    }),
+    "full request body",
+);
+ok(seen[0]!.auth === `Bearer ${KEY}`, "api key sent as bearer");
 ok(
     parseJson(r.content, verdict)?.verdict === "consistent",
     "json-schema reply",
 );
 ok(r.completionTokens === 7 && r.reasoning === "hmm", "usage and reasoning");
-const b = seen[0]!;
-ok(b.auth === "Bearer sekret", "api key sent as bearer");
-ok(
-    b.body.reasoning_effort === "none",
-    "thinking:false -> reasoning_effort none",
-);
-ok(
-    (b.body.response_format as { type: string }).type === "json_schema",
-    "response_format json_schema",
-);
 
-await llm.chat({ messages: user });
+await llm.chat({ messages: user, thinking: true });
 ok(
-    !("reasoning_effort" in seen[1]!.body),
-    "thinking unset: no reasoning_effort",
+    same(seen[1]!.body, { model: "m", messages: user, stream: false }),
+    "thinking:true and no options: minimal body",
 );
 await createLlm({ baseUrl, model: "m" }).chat({ messages: user });
 ok(seen[2]!.auth === undefined, "no key: no auth header");
 
 mode = "tool";
-const t = await llm.chat({
-    messages: user,
-    tools: [{ name: "get_balance", description: "d", parameters: {} }],
-});
+const t = await llm.chat({ messages: user, tools: [tool] });
+const tc = t.toolCalls[0]!;
 ok(
-    t.toolCalls[0]?.function.name === "get_balance" &&
-        parseJson(
-            t.toolCalls[0].function.arguments,
-            z.object({ token: z.string() }),
-        )?.token === "USDC",
+    tc.function.name === "get_balance" &&
+        parseJson(tc.function.arguments, z.object({ token: z.string() }))
+            ?.token === "USDC",
     "tool call parsed",
 );
 ok(
-    (seen[3]!.body.tools as { type: string }[])[0]!.type === "function",
-    "tools sent",
+    (tc as { extra_content?: unknown }).extra_content !== undefined,
+    "extra tool-call fields kept",
 );
 
 ok(parseJson("not json", verdict) === null, "parseJson: invalid JSON -> null");
@@ -112,29 +149,39 @@ ok(
     "parseJson: schema mismatch -> null",
 );
 
-mode = "bad";
-await rejects(llm.chat({ messages: user }), "invalid response rejected");
-mode = "500";
-try {
-    await llm.chat({ messages: user });
-    throw new Error("FAIL no error on 500");
-} catch (e) {
-    ok(
-        e instanceof LlmError &&
-            e.kind === "http" &&
-            !e.message.includes("sekret"),
-        "http error, no key leak",
-    );
-}
-mode = "hang";
-try {
-    await llm.chat({ messages: user, timeoutMs: 200 });
-    throw new Error("FAIL no timeout");
-} catch (e) {
-    ok(
-        e instanceof LlmError && e.kind === "timeout",
-        "timeout reported as timeout",
-    );
+mode = "badshape";
+ok(
+    (await fails(llm.chat({ messages: user }))).kind === "invalid",
+    "bad shape: invalid",
+);
+mode = "html";
+ok(
+    (await fails(llm.chat({ messages: user }))).kind === "invalid",
+    "200 non-JSON: invalid",
+);
+mode = "401";
+const e401 = await fails(llm.chat({ messages: user }));
+ok(
+    e401.kind === "http" &&
+        e401.message.includes("LLM HTTP 401") &&
+        e401.message.includes("***"),
+    "http error: kind and status",
+);
+ok(!e401.message.includes(KEY), "key masked in echoed body");
+const eHdr = await fails(
+    createLlm({ baseUrl, model: "m", apiKey: "sek\nret" }).chat({
+        messages: user,
+    }),
+);
+ok(
+    eHdr.kind === "http" && !eHdr.message.includes("sek\nret"),
+    "key masked in fetch error",
+);
+
+for (const m of ["hang", "half"]) {
+    mode = m;
+    const e = await fails(llm.chat({ messages: user, timeoutMs: 200 }));
+    ok(e.kind === "timeout", `timeout reported as timeout (${m})`);
 }
 server.closeAllConnections();
 server.close();
