@@ -6,10 +6,10 @@
 // Refuses anything but a local anvil node. Keys are anvil's public test keys (public mnemonic).
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { eq } from "drizzle-orm";
-import { bytesToHex, createPublicClient, http } from "viem";
+import { bytesToHex } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 import { getClient } from "../src/chain/client.js";
 import { config } from "../src/config.js";
@@ -39,7 +39,7 @@ if (chainId !== 31337 || config.CHAIN_ID !== 31337)
     die(
         `chain id is ${chainId} (CHAIN_ID ${config.CHAIN_ID}); only anvil 31337 is allowed`,
     );
-await createPublicClient({ transport: http(config.RPC_URL) })
+await client
     .request({ method: "anvil_nodeInfo" } as never)
     .catch(() => die("node is not anvil; refusing"));
 const dbUrl = new URL(config.DATABASE_URL!);
@@ -52,7 +52,7 @@ if (
     (await db.select().from(keyStore)).length
 )
     die(
-        "database is not empty. Fresh start: docker compose down -v && docker compose up -d && npm run db:migrate",
+        "database is not empty. Fresh start: docker compose down -v && docker compose up -d --wait && npm run db:migrate",
     );
 
 // 3. Deploy and fund with the Foundry scripts.
@@ -67,7 +67,16 @@ const env = {
     DEPLOYER_PRIVATE_KEY: hd(0).key,
     OWNER_PRIVATE_KEY: hd(1).key,
     DEMO_MNEMONIC: MNEMONIC,
+    // Set here, so a stray shell variable cannot change the caps printed below.
     N_AGENTS: "1",
+    AGENT_NONCE: "0",
+    AGENT_USDC_FUND: "1000000000",
+    USDC_MAX_PER_PAYMENT: "100000000",
+    USDC_MAX_PER_WINDOW: "500000000",
+    AGENT_ETH_FUND: "1000000000000000000",
+    ETH_MAX_PER_PAYMENT: "100000000000000000",
+    ETH_MAX_PER_WINDOW: "500000000000000000",
+    SESSION_KEY_TTL: "2592000",
 };
 for (const s of ["Deploy", "DemoAgents"])
     try {
@@ -94,8 +103,7 @@ const dep = read("anvil.json");
 const demo = read("demo-agents.json");
 
 // 4. Agent, key, session and relayer keys.
-const password =
-    randomBytes(24).toString("base64url") + randomBytes(8).toString("hex");
+const password = randomBytes(32).toString("hex");
 const [agent] = await db
     .insert(agents)
     .values({
@@ -129,8 +137,11 @@ for (let i = 0; i < 60 && !funded; i++) {
 }
 if (!funded) die("the watcher did not book the account in 60 s");
 
+// `mode` applies only when the file is created: remove an old one first.
+const envFile = resolve(import.meta.dirname, "../.demo.env");
+rmSync(envFile, { force: true });
 writeFileSync(
-    resolve(import.meta.dirname, "../.demo.env"),
+    envFile,
     [
         `RPC_URL=${config.RPC_URL}`,
         `CHAIN_ID=31337`,

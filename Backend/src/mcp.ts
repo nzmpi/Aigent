@@ -26,7 +26,19 @@ export interface McpDeps {
     // Called only when a new request must be reserved: replaying a payment needs no node.
     windowIndex: () => Promise<bigint>;
     maxPerMinute: number;
+    // From our own config (D24), never from a token contract: a fake token could call itself USDC.
+    usdc?: string;
 }
+
+const ETH_ZERO = "0x" + "00".repeat(20);
+// Unknown token: no symbol, no decimals.
+const tokenInfo = (deps: McpDeps, token: string) => {
+    const t = token.toLowerCase();
+    if (t === ETH_ZERO) return { symbol: "ETH", decimals: 18 };
+    if (deps.usdc && t === deps.usdc.toLowerCase())
+        return { symbol: "USDC", decimals: 6 };
+    return {};
+};
 
 const ADDRESS = z
     .string()
@@ -109,7 +121,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         "get_balance",
         {
             description:
-                "Balance of your account per token, in smallest units, as strings (token 0x000...000 is ETH). It is the ledger balance: it trails the chain by the confirmations and does not subtract payments still pending.",
+                "Balance of your account per token (symbol and decimals when known), in smallest units, as strings (token 0x000...000 is ETH). It is the ledger balance: it trails the chain by the confirmations and does not subtract payments still pending.",
             inputSchema: z.object({ account: ACCOUNT }),
         },
         guard(log, async ({ account: addr }: { account?: string }) => {
@@ -128,6 +140,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                 balances: await Promise.all(
                     tokens.map(async (token) => ({
                         token,
+                        ...tokenInfo(deps, token),
                         balance: (
                             await accountBalance(db, a.id, token)
                         ).toString(),
@@ -141,7 +154,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         "get_policy",
         {
             description:
-                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. Tokens are listed by address only (0x000...000 is ETH); take the address from here when you pay. A payment over a cap or to another recipient waits for the owner's approval. A payment far over the cap can be refused outright. Both caps 0 means every payment needs approval.",
+                "Your spending policy per token (symbol, decimals, address): whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. A payment over a cap or to another recipient waits for the owner's approval. A payment far over the cap can be refused outright. Both caps 0 means every payment needs approval.",
             inputSchema: z.object({ account: ACCOUNT }),
         },
         guard(log, async ({ account: addr }: { account?: string }) => {
@@ -158,6 +171,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                 account: a.address,
                 tokens: pol.map((p) => ({
                     token: p.token,
+                    ...tokenInfo(deps, p.token),
                     allowed: p.allowed,
                     max_per_payment: String(p.maxPerPayment),
                     max_per_window: String(p.maxPerWindow),
@@ -185,7 +199,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                         "Unique per payment you intend to make, 1-128 chars.",
                     ),
                 token: ADDRESS.describe(
-                    "Token address, exactly as in get_policy or get_balance; never guess it. 0x0000000000000000000000000000000000000000 is ETH (18 decimals), not USDC. A payment in the wrong token cannot be undone.",
+                    "Token address from get_policy, picked by symbol; never guess it. 0x0000000000000000000000000000000000000000 is ETH.",
                 ),
                 recipient: ADDRESS,
                 amount: z

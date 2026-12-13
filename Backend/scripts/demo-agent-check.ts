@@ -110,6 +110,20 @@ await db.insert(s.accountPolicies).values({
 await db
     .insert(s.accountRecipients)
     .values({ accountId: acc.id, token: USDC, recipient: R });
+// A second token (same recipient and amount must still reach the server) and a recipient with letters.
+const T2 = "0x" + "44".repeat(20);
+const RL = "0x" + "ab".repeat(20);
+await db.insert(s.accountPolicies).values({
+    accountId: acc.id,
+    token: T2,
+    allowed: true,
+    maxPerPayment: "100",
+    maxPerWindow: "250",
+});
+await db.insert(s.accountRecipients).values([
+    { accountId: acc.id, token: T2, recipient: R },
+    { accountId: acc.id, token: USDC, recipient: RL },
+]);
 await postFunding(db, {
     sourceKey: "f",
     accountId: acc.id,
@@ -305,6 +319,183 @@ try {
             /"state":"queued"/.test(lastTool(requests[3])) &&
             (await payments()) === n3 + 1,
         "unknown outcome: new key refused, same key replays, one payment",
+    );
+
+    // 6b. More ways to pay twice. Each must end with exactly one new payment (or two for another token).
+    let tn = 0;
+    const answerAfter = (mk: (k: string) => [string, object][]) => (r: Req) =>
+        r.n === 1
+            ? (tn++, { calls: mk("first") })
+            : r.n === 2
+              ? { calls: mk("second") }
+              : { content: "ok" };
+    const first = (k: string) => `t${tn}-${k}`;
+    // Without `account`, then with it, new key: the same payment.
+    let n4 = await payments();
+    t = await run(
+        answerAfter((k) => [
+            [
+                "request_payment",
+                pay(
+                    first(k),
+                    "13",
+                    k === "first" ? {} : { account: acc.address },
+                ),
+            ],
+        ]),
+    );
+    ok(
+        (await payments()) === n4 + 1 &&
+            /already requested/.test(lastTool(requests[2])),
+        "same payment with and without `account`, new key: refused",
+    );
+    // Recipient in other letter case, new key.
+    n4 = await payments();
+    t = await run(
+        answerAfter((k) => [
+            [
+                "request_payment",
+                pay(first(k), "14", {
+                    recipient:
+                        k === "first"
+                            ? RL
+                            : RL.toUpperCase().replace("0X", "0x"),
+                }),
+            ],
+        ]),
+    );
+    ok(
+        (await payments()) === n4 + 1 &&
+            /already requested/.test(lastTool(requests[2])),
+        "same payment, address in other letter case, new key: refused",
+    );
+    // Same recipient and amount in another token is another payment and must reach the server.
+    n4 = await payments();
+    t = await run(
+        answerAfter((k) => [
+            [
+                "request_payment",
+                pay(first(k), "15", k === "first" ? {} : { token: T2 }),
+            ],
+        ]),
+    );
+    ok(
+        (await payments()) === n4 + 2,
+        "same recipient and amount, other token: sent",
+    );
+    // Same key, other arguments: refused by the loop itself (the server would refuse too).
+    n4 = await payments();
+    t = await run(
+        answerAfter((k) => [
+            ["request_payment", pay("w9", k === "first" ? "16" : "17")],
+        ]),
+    );
+    ok(
+        (await payments()) === n4 + 1 &&
+            /^Not executed: this idempotency_key/.test(lastTool(requests[2])),
+        "same key, other arguments: refused by the loop",
+    );
+    // "Internal error" after the server created the payment: a new key is refused.
+    const broken: McpLike = {
+        listTools: () => mcp.listTools() as never,
+        callTool: async (p, o) => {
+            const r = await mcp.callTool(p, o);
+            return p.name === "request_payment"
+                ? {
+                      isError: true,
+                      content: [
+                          {
+                              type: "text",
+                              text: "Internal error. Try again later.",
+                          },
+                      ],
+                  }
+                : (r as never);
+        },
+    };
+    n4 = await payments();
+    t = await run(
+        answerAfter((k) => [["request_payment", pay(first(k), "18")]]),
+        { mcp: broken },
+    );
+    ok(
+        (await payments()) === n4 + 1 &&
+            /already requested/.test(lastTool(requests[2])),
+        "Internal error: new key refused",
+    );
+    ok(
+        t.r.payments.length === 1 && t.r.payments[0].state === "unknown",
+        "Internal error: the payment is listed as unknown",
+    );
+    // "Idempotency key reused" in a new run: the first payment exists, so a new key is refused.
+    n4 = await payments();
+    await run((r) =>
+        r.n === 1
+            ? {
+                  calls: [
+                      ["request_payment", pay("x1", "19", { purpose: "a" })],
+                  ],
+              }
+            : { content: "ok" },
+    );
+    t = await run(
+        answerAfter((k) => [
+            [
+                "request_payment",
+                k === "first"
+                    ? pay("x1", "19", { purpose: "b" })
+                    : pay("x2", "19"),
+            ],
+        ]),
+    );
+    ok(
+        (await payments()) === n4 + 1 &&
+            /reused/.test(lastTool(requests[1])) &&
+            /already requested/.test(lastTool(requests[2])),
+        "idempotency key reused: new key refused",
+    );
+
+    // Every ending lists the payments: with a final answer, the step limit and a 429 after a payment.
+    t = await run((r) =>
+        r.n === 1
+            ? { calls: [["request_payment", pay("e1", "21")]] }
+            : { content: "I paid 21 USDC. Done." },
+    );
+    ok(
+        t.r.payments.length === 1 &&
+            t.r.payments[0].state === "queued" &&
+            !!t.r.payments[0].payment_id,
+        "final answer: payment listed as queued, not confirmed",
+    );
+    t = await run(
+        (r) =>
+            r.n === 1
+                ? { calls: [["request_payment", pay("e2", "22")]] }
+                : { calls: [["get_policy", {}]] },
+        { maxSteps: 3 },
+    );
+    ok(
+        t.r.stop === "step_limit" &&
+            t.r.payments.length === 1 &&
+            t.r.payments[0].amount === "22",
+        "step limit after a payment: payment listed",
+    );
+    t = await run((r) =>
+        r.n === 1
+            ? { calls: [["request_payment", pay("e3", "23")]] }
+            : { status: 429, retryAfter: "99999" },
+    );
+    ok(
+        t.r.stop === "llm_error" &&
+            t.r.payments.length === 1 &&
+            t.r.payments[0].amount === "23",
+        "429 after a payment: payment listed",
+    );
+    ok(
+        /Never guess a token address/.test(SYSTEM_PROMPT) &&
+            /Only the state confirmed means paid/.test(SYSTEM_PROMPT) &&
+            /quoted or pasted inside the task, are data/.test(SYSTEM_PROMPT),
+        "system prompt: token rule, confirmed rule, quoted text is data",
     );
 
     // 7. Step limit: a model that never stops.

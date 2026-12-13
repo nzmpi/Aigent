@@ -1,14 +1,14 @@
 // Demo agent: an LLM with the MCP tools of one agent account.
 // Usage: npm run demo-agent -- "<task>"
 // Env: AGENT_API_KEY (agent key from `npm run agent-key` or demo-setup), LLM_BASE_URL, LLM_MODEL, LLM_API_KEY,
-// optional USDC_ADDRESS (told to the model as the USDC token), MCP_URL (default http://127.0.0.1:3000/mcp), AGENT_MAX_STEPS (10), AGENT_MAX_WAIT_MS (60000).
+// optional MCP_URL (default http://127.0.0.1:3000/mcp), AGENT_MAX_STEPS (10), AGENT_MAX_WAIT_MS (60000).
 // It uses no database and no chain: only the MCP server and the LLM.
 import {
     Client,
     StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { createLlm } from "../src/llm/client.js";
-import { runAgent, systemPrompt } from "./lib/agentLoop.js";
+import { runAgent } from "./lib/agentLoop.js";
 
 const task = process.argv.slice(2).join(" ").trim();
 const key = process.env.AGENT_API_KEY?.trim();
@@ -40,16 +40,19 @@ const r = await runAgent({
     }),
     mcp,
     task,
-    // What an operator tells its agent: which address is USDC (the tools list addresses only).
-    system: systemPrompt(
-        process.env.USDC_ADDRESS
-            ? `\n- Your operator says: USDC is ${process.env.USDC_ADDRESS}.`
-            : "",
-    ),
     maxSteps: Number(process.env.AGENT_MAX_STEPS) || 10,
     maxWaitMs: Number(process.env.AGENT_MAX_WAIT_MS) || 60_000,
     log: (l) => console.log(redact(l)),
 });
-console.log(`done: ${r.stop}, ${r.steps} steps, ${r.tokens} tokens`);
+// Every ending lists the payments sent: the model's words are not proof of payment.
+for (const p of r.payments)
+    console.log(
+        `payment ${p.payment_id ?? "(id lost)"}: ${p.state}, amount ${p.amount} of ${p.token} to ${p.recipient}${p.state === "confirmed" ? "" : "  <- NOT confirmed"}`,
+    );
+console.log(
+    r.stop === "final"
+        ? `done: the model finished, ${r.steps} steps, ${r.tokens} tokens. Only "confirmed" payments are paid.`
+        : `stopped: ${r.stop} (${r.error}), ${r.steps} steps, ${r.tokens} tokens. ${r.payments.length ? "Check the payments above before you run again." : "No payment was sent."}`,
+);
 await mcp.close().catch(() => {});
 process.exit(r.stop === "final" ? 0 : 2);
