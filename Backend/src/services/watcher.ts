@@ -18,7 +18,7 @@ import {
     relayerTxs,
     reservations,
 } from "../db/schema.js";
-import { errText } from "../errors.js";
+import { errLog } from "../errors.js";
 import type { Database } from "./intake.js";
 import { reconcileOnce } from "./reconcile.js";
 import {
@@ -560,7 +560,7 @@ export function startWatcher(
                 await reconcileOnce(db, client, o.usdc, log);
             }
         } catch (e) {
-            log.error(errText(e));
+            log.error(errLog(e));
         } finally {
             running = false;
         }

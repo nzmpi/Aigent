@@ -11,7 +11,7 @@ import {
     paymentRequests,
     reservations,
 } from "../db/schema.js";
-import { AppError, errText } from "../errors.js";
+import { AppError, errLog } from "../errors.js";
 import { decide, hardRule, type Policy } from "./rules.js";
 
 // node-postgres db or a transaction.
@@ -171,7 +171,7 @@ export async function intakePayment(
         } catch (e) {
             // The row is saved: return it as `received`. The caller retries with the same key, or
             // sweepReceived finishes it. Only this failure is caught here.
-            console.error("intake: chain time failed", errText(e));
+            console.error("intake: chain time failed", errLog(e));
             return row;
         }
     } else now = chainTime;

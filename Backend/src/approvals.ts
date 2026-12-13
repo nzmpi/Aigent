@@ -12,7 +12,7 @@ import {
 } from "viem";
 import { z } from "zod/v4";
 import { simulateApproval, typedIntent } from "./chain/account.js";
-import { AppError, errText } from "./errors.js";
+import { AppError, errLog } from "./errors.js";
 import { ETH_ZERO, tokenInfo } from "./mcp.js";
 import {
     approvalIntent,
@@ -120,7 +120,7 @@ export async function registerApprovals(
             return reply
                 .code(status)
                 .send({ error: "bad_request", message: err.message });
-        req.log.error(`approval request failed: ${errText(err)}`);
+        req.log.error(`approval request failed: ${errLog(err)}`);
         return reply
             .code(500)
             .send({ error: "internal", message: "Internal error" });

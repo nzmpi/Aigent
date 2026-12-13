@@ -1,7 +1,7 @@
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { config } from "../config.js";
-import { errText } from "../errors.js";
+import { errLog } from "../errors.js";
 
 const connectionString = config.DATABASE_URL;
 
@@ -10,6 +10,6 @@ if (!connectionString) {
 }
 
 export const pool = new Pool({ connectionString });
-pool.on("error", (e) => console.error("pg pool error", errText(e)));
+pool.on("error", (e) => console.error("pg pool error", errLog(e)));
 
 export const db = drizzle({ client: pool });

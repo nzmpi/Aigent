@@ -23,7 +23,7 @@ import {
     relayerTxs,
     type KeyKind,
 } from "../db/schema.js";
-import { errText } from "../errors.js";
+import { errLog, errText } from "../errors.js";
 import { sweepExpired } from "./approvals.js";
 import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
@@ -112,7 +112,7 @@ async function broadcast(client: PublicClient, raws: Hex[], log: Log) {
             .sendRawTransaction({ serializedTransaction: raw })
             .catch((e) =>
                 log.error(
-                    `executor: broadcast of ${keccak256(raw)} failed: ${errText(e)}`,
+                    `executor: broadcast of ${keccak256(raw)} failed: ${errLog(e)}`,
                 ),
             );
 }
@@ -299,8 +299,8 @@ async function claimOne(
             return raw;
         });
     } catch (e) {
-        const why = errText(e);
-        if (!job) throw new Error(why);
+        if (!job) throw e;
+        const why = errText(e); // the agent reads it: never errLog here
         // The claim rolled back, nothing was sent: retry the job later with backoff. Out of retries:
         // the request goes queued -> failed with its reservation released (D9), in the same transaction.
         const id = job.id;
@@ -347,7 +347,7 @@ async function claimOne(
                 })
                 .where(eq(jobs.id, id));
         });
-        throw new Error(why);
+        throw e; // submitQueued logs it with errLog
     }
 }
 
@@ -373,7 +373,7 @@ export async function submitQueued(
         try {
             c = await claimOne(db, client, o, block.timestamp, f);
         } catch (e) {
-            log.error(errText(e));
+            log.error(errLog(e));
             continue;
         }
         if (c === "empty" || c === "busy") break;
@@ -549,7 +549,7 @@ export function startExecutor(
         try {
             await executeOnce(db, client, o, log);
         } catch (e) {
-            log.error(errText(e));
+            log.error(errLog(e));
         } finally {
             running = false;
         }

@@ -15,7 +15,7 @@ import {
     ledgerEntries,
     paymentRequests,
 } from "./db/schema.js";
-import { AppError, errText } from "./errors.js";
+import { AppError, errLog } from "./errors.js";
 import { agentForKey } from "./services/agentKeys.js";
 import { OWNER_REJECTED } from "./services/approvals.js";
 import { intakePayment, type Database } from "./services/intake.js";
@@ -82,7 +82,7 @@ function guard<A>(log: FastifyBaseLogger, f: (a: A) => Promise<unknown>) {
         } catch (e) {
             if (e instanceof ToolError || e instanceof AppError)
                 return fail(e.message);
-            log.error(`mcp tool failed: ${errText(e)}`);
+            log.error(`mcp tool failed: ${errLog(e)}`);
             return fail("Internal error. Try again later.");
         }
     };
@@ -322,7 +322,7 @@ export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
                     return reply
                         .code(status)
                         .send({ error: "bad_request", message: err.message });
-                req.log.error(`mcp request failed: ${errText(err)}`);
+                req.log.error(`mcp request failed: ${errLog(err)}`);
                 return reply
                     .code(500)
                     .send({ error: "internal", message: "Internal error" });

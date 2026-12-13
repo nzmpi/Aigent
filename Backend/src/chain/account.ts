@@ -79,8 +79,8 @@ const ACCEPT_ANY_SIGNATURE = "0x631626ba7e60e01b60005260206000f3";
  * eth_call of payWithApproval on the latest block (D7). Returns null when it would pay, else the revert name.
  * With `ownerSig` the contract itself checks it against its onchain owner (EOA or ERC-1271, D4).
  * Without one (nothing signed yet) the owner's code is overridden, in this call only, to accept any signature.
- * Throws when the node cannot answer. The error never carries the calldata: it holds the owner's signature,
- * and executor errors end up in the request's `reason`, which the agent reads.
+ * Throws when the node cannot answer. The message never carries the calldata: it holds the owner's signature,
+ * and executor errors end up in the request's `reason`, which the agent reads. The cause does: log it with errLog.
  */
 export async function simulateApproval(
     client: PublicClient,
@@ -115,6 +115,8 @@ export async function simulateApproval(
                 (revert as ContractFunctionRevertedError).data?.errorName ??
                 "reverted"
             );
-        throw new Error(`approval simulation failed: ${errText(e)}`);
+        throw new Error(`approval simulation failed: ${errText(e)}`, {
+            cause: e,
+        });
     }
 }

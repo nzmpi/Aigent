@@ -4,8 +4,8 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer as createHttpServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
+import Fastify from "fastify";
 import {
     createPublicClient,
     createTestClient,
@@ -85,12 +85,21 @@ const app = buildApp(undefined, {
     client: pub,
     chainId: foundry.id,
 });
-// What the API logs about failed requests.
-const logged: string[] = [];
+// The real logger, writing here. `said` is the text of the only line since the last call.
+const out: string[] = [];
+const logger = Fastify({
+    logger: { stream: { write: (l: string) => void out.push(l) } },
+}).log;
 app.addHook("onRequest", async (req) => {
-    const error = (...a: unknown[]) => void logged.push(inspect(a));
-    Object.assign(req, { log: { ...req.log, error } });
+    if (req.method === "POST") Object.assign(req, { log: logger });
 });
+const said = () => {
+    const l = out.filter((x) => JSON.parse(x).level === 50);
+    out.length = 0;
+    if (l.length !== 1) throw new Error(`FAIL ${l.length} error log lines`);
+    return { line: l[0], msg: JSON.parse(l[0]).msg as string };
+};
+const FRAME = /\n {4}at .*:\d+:\d+/;
 try {
     const [funder, recipient, stranger] = (await test.request({
         method: "eth_accounts",
@@ -885,57 +894,80 @@ try {
         db.execute(sql.raw(`drop trigger boom on ${table}`));
     const pe = await ask();
     const sigE = await sign(pe.id);
-    const hidden = (v: unknown, sig: Hex) =>
-        !inspect(v, { depth: 9, maxStringLength: null }).includes(sig.slice(2));
+    // Nothing long enough for a signature, calldata or a raw transaction.
+    const hidden = (line: string) => !/[0-9a-f]{65}/i.test(line);
+    // Drizzle's parameters and Postgres' quoted row stay out too.
+    const noRow = (line: string) =>
+        hidden(line) && !/params|detail"|\(\w{8}-/.test(line);
     await fails("payment_requests", "new.owner_sig is not null");
+    out.length = 0;
     const r500 = await accept(pe.id, sigE);
     await works("payment_requests");
+    const l500 = said();
     ok(
         r500.status === 500 &&
             r500.body.message === "Internal error" &&
-            logged.length === 1 &&
-            logged[0].includes("boom") &&
-            hidden(logged, sigE),
+            noRow(l500.line),
         "approve, database error: generic 500, logged without the signature",
     );
-    const lines: unknown[] = [];
-    const keep = { error: (...a: unknown[]) => void lines.push(a) };
+    ok(
+        l500.msg.startsWith("approval request failed: boom\n") &&
+            /query: update "payment_requests" set .*"owner_sig" = \$\d/.test(
+                l500.msg,
+            ) &&
+            FRAME.test(l500.msg),
+        "approve, database error: cause, query and frames are logged",
+    );
+    const lastAttempt = (id: string) =>
+        db
+            .update(s.jobs)
+            .set({ attempts: MAX_ATTEMPTS - 1 })
+            .where(sql`${s.jobs.payload}->>'paymentId' = ${id}`);
     for (const kind of ["approved", "session key"]) {
         const p = kind === "approved" ? pe : await ask({ amount: 1n });
         if (kind === "approved") await accept(p.id, sigE);
-        await db
-            .update(s.jobs)
-            .set({ attempts: MAX_ATTEMPTS - 1 })
-            .where(sql`${s.jobs.payload}->>'paymentId' = ${p.id}`);
+        await lastAttempt(p.id);
         await fails("relayer_txs", "true");
-        await submitQueued(db, pub, o, keep);
+        out.length = 0;
+        await submitQueued(db, pub, o, logger);
         await works("relayer_txs");
         const r = await row(p.id);
         const [j] = await jobsOf(p.id);
+        const l = said();
         ok(
             r.state === "failed" &&
                 r.reason === "submit failed: boom" &&
-                j.lastError === "boom" &&
-                inspect(lines).includes("boom") &&
-                !/params|0x[0-9a-f]{100}/.test(
-                    inspect(lines, { depth: 9, maxStringLength: null }),
-                ),
-            `last attempt, database error (${kind}): reason, job and log hold only the cause`,
+                j.lastError === "boom",
+            `last attempt, database error (${kind}): reason and last_error hold only the cause`,
         );
-        lines.length = 0;
+        ok(
+            noRow(l.line) &&
+                l.msg.startsWith("boom\n") &&
+                l.msg.includes('query: insert into "relayer_txs"') &&
+                FRAME.test(l.msg),
+            `last attempt, database error (${kind}): the log has query and frames, no signature`,
+        );
     }
     await byHand(pe.id, sigE);
     ok(
         (await state(pe.id)) === "confirmed",
         "failed here but paid onchain by hand: confirmed",
     );
-    // A node that refuses the broadcast, over HTTP: viem puts the request body in the message.
+    // A node that refuses some calls over HTTP and quotes the request in its answer.
+    let refused = "eth_sendRawTransaction";
     const refuse = createHttpServer((req, res) => {
         let body = "";
         req.on("data", (c) => (body += c));
         req.on("end", async () => {
-            if (body.includes("eth_sendRawTransaction"))
-                return res.writeHead(500).end();
+            if (body.includes(refused))
+                return res.writeHead(500).end(
+                    JSON.stringify({
+                        error: {
+                            code: -32000,
+                            message: `insufficient funds, got ${body}`,
+                        },
+                    }),
+                );
             const r = await fetch(`http://127.0.0.1:${port}`, {
                 method: "POST",
                 headers: { "content-type": "application/json" },
@@ -955,18 +987,44 @@ try {
     const pb = await ask();
     const sigB = await sign(pb.id);
     await accept(pb.id, sigB);
-    await submitQueued(db, refusing, o, keep);
-    refuse.close();
+    out.length = 0;
+    await submitQueued(db, refusing, o, logger);
     const hb = (await txOf(pb.id)).hashes[0];
+    const lb = said();
     ok(
-        lines.length === 1 &&
-            inspect(lines).includes(hb) &&
-            hidden(lines, sigB),
-        "broadcast refused: logged with the tx hash, without the transaction",
+        hidden(lb.line) &&
+            lb.msg.includes(hb) &&
+            lb.msg.includes("insufficient funds") &&
+            FRAME.test(lb.msg),
+        "broadcast refused: hash, node's answer and frames are logged, not the transaction",
     );
     await tendRelayers(db, pub, { ...o, stuckMs: 0 }, log);
     await confirm();
     ok((await state(pb.id)) === "confirmed", "broadcast refused: resent, paid");
+
+    // The same for the simulation before sending: the node's answer goes to the log only.
+    const pn = await ask();
+    const sigN = await sign(pn.id);
+    await accept(pn.id, sigN);
+    await lastAttempt(pn.id);
+    refused = sigN.slice(2);
+    out.length = 0;
+    await submitQueued(db, refusing, o, logger);
+    refuse.close();
+    const ln = said();
+    const why = (await jobsOf(pn.id))[0].lastError!;
+    ok(
+        (await row(pn.id)).reason === `submit failed: ${why}` &&
+            why.startsWith("approval simulation failed: ") &&
+            !/insufficient funds|details|jsonrpc|\n/.test(why),
+        "last attempt, node error: reason and last_error have no node details",
+    );
+    ok(
+        hidden(ln.line) &&
+            ln.msg.includes("insufficient funds") &&
+            FRAME.test(ln.msg),
+        "last attempt, node error: the log has them, without the signature",
+    );
 
     // 12c. The settings script: at most 24 hours.
     const settings = (...args: string[]) =>
