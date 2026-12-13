@@ -141,7 +141,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         "get_policy",
         {
             description:
-                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. A payment over a cap or to another recipient waits for the owner's approval. A payment far over the cap can be refused outright. Both caps 0 means every payment needs approval.",
+                "Your spending policy per token: whether it is allowed, the max per payment and per 24h window (smallest units, strings), and the recipients that need no approval. Tokens are listed by address only (0x000...000 is ETH); take the address from here when you pay. A payment over a cap or to another recipient waits for the owner's approval. A payment far over the cap can be refused outright. Both caps 0 means every payment needs approval.",
             inputSchema: z.object({ account: ACCOUNT }),
         },
         guard(log, async ({ account: addr }: { account?: string }) => {
@@ -185,7 +185,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                         "Unique per payment you intend to make, 1-128 chars.",
                     ),
                 token: ADDRESS.describe(
-                    "Token address; 0x0000000000000000000000000000000000000000 is ETH.",
+                    "Token address, exactly as in get_policy or get_balance; never guess it. 0x0000000000000000000000000000000000000000 is ETH (18 decimals), not USDC. A payment in the wrong token cannot be undone.",
                 ),
                 recipient: ADDRESS,
                 amount: z

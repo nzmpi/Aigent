@@ -4,3 +4,4 @@ PLAN.md
 .env
 node_modules/
 dist/
+.demo.env
