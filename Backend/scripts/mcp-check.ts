@@ -9,6 +9,7 @@ import { eq } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
+import { reject, sweepExpired } from "../src/services/approvals.js";
 import { sweepReceived } from "../src/services/intake.js";
 import { postFunding } from "../src/services/ledger.js";
 import { freshDb, ok } from "./lib/harness.js";
@@ -22,7 +23,7 @@ const W = 20_000n;
 const { db, drop } = await freshDb();
 const mcp = (maxPerMinute: number) => ({
     db,
-    windowIndex: async () => W,
+    chainTime: async () => W * 86_400n,
     maxPerMinute,
     usdc: undefined as string | undefined,
 });
@@ -305,6 +306,56 @@ try {
         "get_payment",
     );
 
+    // What the agent is told about the approval.
+    const ask = async (key: string) =>
+        (
+            await call(
+                a,
+                "request_payment",
+                pay({ idempotency_key: key, amount: "101" }),
+            )
+        ).data.payment_id as string;
+    const told = async (id: string) =>
+        (await call(a, "get_payment", { payment_id: id })).data;
+    const w1 = await told(await ask("ap1"));
+    ok(
+        Date.parse(w1.approval_expires_at) > Date.now() &&
+            w1.meaning.includes("Nothing is paid yet"),
+        "awaiting approval: tells until when",
+    );
+    await reject(db, w1.payment_id);
+    const w2 = await told(w1.payment_id);
+    ok(
+        w2.state === "rejected" &&
+            w2.reason === "owner_rejected" &&
+            w2.meaning.includes("owner refused"),
+        "rejected by the owner, not by policy",
+    );
+    const ex = await ask("ap2");
+    await db
+        .update(s.paymentRequests)
+        .set({ approvalExpiresAt: new Date(0) })
+        .where(eq(s.paymentRequests.id, ex));
+    await sweepExpired(db);
+    const w3 = await told(ex);
+    ok(
+        w3.state === "expired" &&
+            w3.meaning.includes("did not approve in time") &&
+            !("approval_expires_at" in w3),
+        "expired: told so",
+    );
+    const aq = await ask("ap3");
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "queued", reason: null, ownerSig: "0x5ec4e7" })
+        .where(eq(s.paymentRequests.id, aq));
+    const w4 = await call(a, "get_payment", { payment_id: aq });
+    ok(
+        w4.data.meaning.includes("owner approved") &&
+            !w4.text.includes("5ec4e7"),
+        "approved: told so, without the owner's signature",
+    );
+
     // Bad input is rejected at the boundary; nothing is created.
     const before = (await db.select().from(s.paymentRequests)).length;
     for (const [label, o] of [
@@ -458,7 +509,7 @@ try {
 
     // Chain node down: a replay needs no window index; a new request is saved as received.
     const down = await start(10_000, {
-        windowIndex: async () => {
+        chainTime: async () => {
             throw new Error("secret node failure");
         },
     });
@@ -506,7 +557,7 @@ try {
             ).length;
         const r0 = await reservedNow();
         ok((await jobsFor()) === 0, "node down: no job yet");
-        await sweepReceived(db, W, 0);
+        await sweepReceived(db, W * 86_400n, 0);
         const done = await nd();
         ok(
             done.data?.payment_id === nw.data.payment_id &&

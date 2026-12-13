@@ -2,13 +2,19 @@ import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
 import {
     encodeFunctionData,
     keccak256,
-    parseAbi,
     TransactionNotFoundError,
     type Address,
     type Hex,
     type LocalAccount,
     type PublicClient,
 } from "viem";
+import {
+    ACCOUNT_ABI,
+    PAY_GAS,
+    simulateApproval,
+    toIntent,
+    typedIntent,
+} from "../chain/account.js";
 import {
     accounts,
     jobs,
@@ -17,28 +23,11 @@ import {
     relayerTxs,
     type KeyKind,
 } from "../db/schema.js";
+import { sweepExpired } from "./approvals.js";
 import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
 import { failPayment, withPayment } from "./watcher.js";
 
-const ABI = parseAbi([
-    "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
-    "function pay(PaymentIntent intent, bytes sessionSig)",
-    "function sessionKeyExpiry(address key) view returns (uint256)",
-]);
-const INTENT_TYPES = {
-    PaymentIntent: [
-        { name: "account", type: "address" },
-        { name: "token", type: "address" },
-        { name: "recipient", type: "address" },
-        { name: "amount", type: "uint256" },
-        { name: "requestId", type: "bytes32" },
-        { name: "deadline", type: "uint256" },
-    ],
-} as const;
-// Fixed, no estimate: a pay() that will revert is still mined, and the watcher fails it on our hash (D9).
-// shortcut: an ETH payment to a recipient contract with a heavy receive() can run out of gas; estimate then.
-const PAY_GAS = 300_000n;
 const SELF_GAS = 21_000n;
 export const MAX_ATTEMPTS = 10;
 // A cached account -> session key choice is re-read from chain after this, so a revoked key drops out.
@@ -86,7 +75,7 @@ async function sessionKey(
         for (const k of await listKeys(db, "session")) {
             const expiry = await client.readContract({
                 address: account as Address,
-                abi: ABI,
+                abi: ACCOUNT_ABI,
                 functionName: "sessionKeyExpiry",
                 args: [k.address as Address],
             });
@@ -188,37 +177,54 @@ async function claimOne(
                     })
                     .where(eq(jobs.id, job!.id));
             const paymentId = (job.payload as { paymentId: string }).paymentId;
-            // Unlocked read: account address, token and windowIndex of a queued request never change.
+            // Unlocked read: account address, token, windowIndex and approval of a queued request never change.
             const [ref] = await tx
                 .select({
-                    accountId: paymentRequests.accountId,
+                    p: paymentRequests,
                     address: accounts.address,
-                    windowIndex: paymentRequests.windowIndex,
                 })
                 .from(paymentRequests)
                 .innerJoin(accounts, eq(accounts.id, paymentRequests.accountId))
                 .where(eq(paymentRequests.id, paymentId));
-            // Never past the reserved window (D5): a late tx reverts with Expired instead of counting in the next one.
-            const ttlEnd = now + BigInt(o.intentTtlSeconds);
-            // M5: an approved request (D3) has no reservation; skip the clamp for it instead.
-            if (ref.windowIndex === null)
-                throw new Error(
-                    `executor: queued payment ${paymentId} has no windowIndex`,
+            const ownerSig = ref.p.ownerSig as Hex | null;
+            let deadline: bigint;
+            let session: LocalAccount | undefined;
+            // Before the locks: both branches may read chain, the second may decrypt a key.
+            if (ownerSig) {
+                // Approved (D3): the deadline the owner signed, no reservation, no window clamp. Simulated again
+                // because things can change after approval (balance, policy, an ERC-1271 owner's signers), and a
+                // reverted tx would publish a signature that still pays until the deadline.
+                deadline = ref.p.approvalDeadline!;
+                const revert = await simulateApproval(
+                    client,
+                    toIntent(ref.p, ref.address, deadline),
+                    ownerSig,
                 );
-            const windowEnd = (ref.windowIndex + 1n) * 86_400n - 1n;
-            const deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
-            // Before the locks: this may read chain and decrypt a key.
-            const session = await sessionKey(
-                db,
-                client,
-                ref.address,
-                deadline,
-                o.pw,
-            );
+                if (revert)
+                    throw new Error(
+                        `executor: payWithApproval would revert: ${revert}`,
+                    );
+            } else {
+                // Never past the reserved window (D5): a late tx reverts with Expired instead of counting in the next one.
+                const ttlEnd = now + BigInt(o.intentTtlSeconds);
+                if (ref.p.windowIndex === null)
+                    throw new Error(
+                        `executor: queued payment ${paymentId} has no windowIndex`,
+                    );
+                const windowEnd = (ref.p.windowIndex + 1n) * 86_400n - 1n;
+                deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
+                session = await sessionKey(
+                    db,
+                    client,
+                    ref.address,
+                    deadline,
+                    o.pw,
+                );
+            }
             await tx
                 .select({ id: accounts.id })
                 .from(accounts)
-                .where(eq(accounts.id, ref.accountId))
+                .where(eq(accounts.id, ref.p.accountId))
                 .for("no key update");
             const [p] = await tx
                 .select()
@@ -229,7 +235,6 @@ async function claimOne(
                 await done();
                 return "done";
             }
-            const acct = { address: ref.address };
             const [rel] = await tx
                 .select()
                 .from(relayers)
@@ -238,34 +243,25 @@ async function claimOne(
                 .for("update", { skipLocked: true });
             if (!rel) return "busy"; // all relayers locked by other workers; nothing written
 
-            const intent = {
-                account: acct.address as Address,
-                token: p.token as Address,
-                recipient: p.recipient as Address,
-                amount: BigInt(p.amount),
-                requestId: p.requestId as Hex,
-                deadline,
-            };
-            const sig = await session.signTypedData({
-                domain: {
-                    name: "AgentAccount",
-                    version: "1",
-                    chainId: o.chainId,
-                    verifyingContract: intent.account,
-                },
-                types: INTENT_TYPES,
-                primaryType: "PaymentIntent",
-                message: intent,
-            });
-            // M5 hook: a request the owner approved (D3) carries the owner signature and calls
-            // payWithApproval(intent, ownerSig) here instead; the rest of the path is the same.
-            const data = encodeFunctionData({
-                abi: ABI,
-                functionName: "pay",
-                args: [intent, sig],
-            });
+            const intent = toIntent(p, ref.address, deadline);
+            const data = ownerSig
+                ? encodeFunctionData({
+                      abi: ACCOUNT_ABI,
+                      functionName: "payWithApproval",
+                      args: [intent, ownerSig],
+                  })
+                : encodeFunctionData({
+                      abi: ACCOUNT_ABI,
+                      functionName: "pay",
+                      args: [
+                          intent,
+                          await session!.signTypedData(
+                              typedIntent(o.chainId, intent),
+                          ),
+                      ],
+                  });
             const t = {
-                to: acct.address,
+                to: ref.address,
                 data,
                 gas: PAY_GAS,
                 nonce: rel.nextNonce,
@@ -508,15 +504,17 @@ export async function tendRelayers(
     }
 }
 
-// One executor pass: finish stale `received` requests, register relayers, repair in-flight txs, submit.
+// One executor pass: expire unapproved requests, finish stale `received` ones, register relayers, repair
+// in-flight txs, submit.
 export async function executeOnce(
     db: Database,
     client: PublicClient,
     o: ExecOpts,
     log: Log,
 ) {
+    await sweepExpired(db); // first: it needs no node
     const block = await client.getBlock({ blockTag: "latest" });
-    await sweepReceived(db, block.timestamp / 86_400n, o.receivedGraceMs);
+    await sweepReceived(db, block.timestamp, o.receivedGraceMs);
     await ensureRelayers(db, client);
     await tendRelayers(db, client, o, log);
     await submitQueued(db, client, o, log);

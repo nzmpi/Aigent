@@ -1,7 +1,11 @@
 // Intake on real Postgres: rules end to end, window cap and idempotency under concurrency.
 import { and, eq } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
-import { intakePayment, type PaymentInput } from "../src/services/intake.js";
+import {
+    intakePayment as intake,
+    type Database,
+    type PaymentInput,
+} from "../src/services/intake.js";
 import { freshDb, ok, rejects } from "./lib/harness.js";
 
 const ETH = "0x0000000000000000000000000000000000000000";
@@ -9,6 +13,8 @@ const USDC = "0x" + "11".repeat(20);
 const R = "0x" + "22".repeat(20); // allowlisted
 const X = "0x" + "33".repeat(20); // not allowlisted
 const W = 20_000n; // windowIndex
+const intakePayment = (d: Database, i: PaymentInput, w: bigint) =>
+    intake(d, i, w * 86_400n);
 
 const { db, drop } = await freshDb();
 try {

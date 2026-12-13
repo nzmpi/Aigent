@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, eq, lt, sql } from "drizzle-orm";
-import type { PgDatabase } from "drizzle-orm/pg-core";
+import type { PgDatabase, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { encodeAbiParameters, isAddress, keccak256 } from "viem";
 import {
     accountPolicies,
@@ -88,13 +88,13 @@ async function loadPolicy(
 /**
  * Takes a payment request from `received` to queued | awaiting_approval | rejected (D9).
  * Order: idempotency, then hard rules (snapshot, no lock), then reservation and state move under
- * the account row lock (finishReceived). `windowIndex` = latest block.timestamp / 1 days (D5), from the caller.
+ * the account row lock (finishReceived). `chainTime` = latest block.timestamp (D5), from the caller.
  * Returns the payment_requests row. Same key + same body replays it; other body is a 409.
  */
 export async function intakePayment(
     db: Database,
     input: PaymentInput,
-    windowIndex: bigint | (() => Promise<bigint>),
+    chainTime: bigint | (() => Promise<bigint>),
 ) {
     const i = validate(input);
     const [acct] = await db
@@ -164,18 +164,18 @@ export async function intakePayment(
         if (row.state !== "received") return row;
     }
     // A function is called only now, so replaying a decided request needs no chain node.
-    let w: bigint;
-    if (typeof windowIndex === "function") {
+    let now: bigint;
+    if (typeof chainTime === "function") {
         try {
-            w = await windowIndex();
+            now = await chainTime();
         } catch (e) {
             // The row is saved: return it as `received`. The caller retries with the same key, or
             // sweepReceived finishes it. Only this failure is caught here.
-            console.error("intake: window index failed", e);
+            console.error("intake: chain time failed", e);
             return row;
         }
-    } else w = windowIndex;
-    return finishReceived(db, row, w);
+    } else now = chainTime;
+    return finishReceived(db, row, now);
 }
 
 type Payment = typeof paymentRequests.$inferSelect;
@@ -187,8 +187,9 @@ type Payment = typeof paymentRequests.$inferSelect;
 export async function finishReceived(
     db: Database,
     row: Payment,
-    windowIndex: bigint,
+    chainTime: bigint,
 ) {
+    const windowIndex = chainTime / 86_400n;
     const { id } = row;
     const i = { ...row, amount: BigInt(row.amount) };
     const acct = { id: row.accountId };
@@ -197,9 +198,7 @@ export async function finishReceived(
 
     // 3. State move, one transaction.
     return db.transaction(async (tx) => {
-        const move = async (
-            set: Partial<typeof paymentRequests.$inferInsert>,
-        ) => {
+        const move = async (set: PgUpdateSetSource<typeof paymentRequests>) => {
             const [r] = await tx
                 .update(paymentRequests)
                 .set({ ...set, updatedAt: sql`now()` })
@@ -269,6 +268,17 @@ export async function finishReceived(
             i.amount,
         );
 
+        if (d.state === "awaiting_approval") {
+            const [{ ttl }] = await tx
+                .select({ ttl: agents.approvalTtlSeconds })
+                .from(agents)
+                .where(eq(agents.id, row.agentId));
+            return move({
+                ...d,
+                approvalExpiresAt: sql`now() + make_interval(secs => ${ttl})`,
+                approvalDeadline: chainTime + BigInt(ttl) + LANDING_SECONDS,
+            });
+        }
         if (d.state !== "queued") return move(d);
         await tx
             .insert(reservations)
@@ -298,11 +308,14 @@ export async function finishReceived(
 }
 
 export const SUBMIT_PAYMENT = "submit_payment";
+// The onchain deadline is this much later than the approval expiry, so a payment approved at the last moment
+// still has time to land: about 20 resends at the default TX_STUCK_MS. Longer keeps a signature usable longer.
+export const LANDING_SECONDS = 600n;
 
 // Finishes requests left in `received` (a crash between the insert and the move, and no replay).
 export async function sweepReceived(
     db: Database,
-    windowIndex: bigint,
+    chainTime: bigint,
     olderThanMs: number,
 ) {
     const stale = await db
@@ -317,6 +330,6 @@ export async function sweepReceived(
                 ),
             ),
         );
-    for (const r of stale) await finishReceived(db, r, windowIndex);
+    for (const r of stale) await finishReceived(db, r, chainTime);
     return stale.length;
 }

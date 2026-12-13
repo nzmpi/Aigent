@@ -146,6 +146,7 @@ export async function watchOnce(
         });
         for (const l of logs) await applyFinal(c, l);
         await failReverted(db, client, known, cursor + 1n, safe);
+        await failLapsed(db, client, safe);
         await db
             .insert(chainCursors)
             .values({ name: CURSOR, block: safe })
@@ -409,9 +410,13 @@ async function applyFinal(c: Ctx, l: EventLog) {
                     );
                     return post(tx, { ...m, sourceKey });
                 }
-                if (p.state === "submitted" || p.state === "included")
-                    await setPayment(tx, p.id, { state: "confirmed" });
-                else if (p.state !== "confirmed")
+                // Any state: an owner signature can be sent by anyone (D19), so the chain has the last word.
+                if (p.state !== "confirmed")
+                    await setPayment(tx, p.id, {
+                        state: "confirmed",
+                        reason: null,
+                    });
+                if (!["submitted", "included", "confirmed"].includes(p.state))
                     console.error(
                         `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
                     );
@@ -427,7 +432,9 @@ async function applyFinal(c: Ctx, l: EventLog) {
     }
 }
 
-// A reverted pay/payWithApproval of a submitted payment: failed, reservation released (D9).
+// A reverted pay() of a submitted payment: failed, reservation released (D9). A reverted payWithApproval only
+// gets its reason: the revert left the owner's signature public and unused, so it can still pay until the
+// deadline. Calling it failed would invite a second request for the same payment; failLapsed does it later.
 async function failReverted(
     db: Database,
     client: PublicClient,
@@ -463,15 +470,38 @@ async function failReverted(
                 );
             if (!ours) continue;
             await withPayment(db, accountId, ours.requestId, async (tx, p) => {
+                if (p?.state !== "submitted") return;
+                const reason = `reverted onchain: ${r.transactionHash}`;
+                if (p.ownerSig) await setPayment(tx, p.id, { reason });
+                else await failPayment(tx, p, reason);
+            });
+        }
+    }
+}
+
+// Approved payments with no Paid up to `safe` once its time is past their deadline: they can never pay now.
+async function failLapsed(db: Database, client: PublicClient, safe: bigint) {
+    const rows = await db
+        .select()
+        .from(paymentRequests)
+        .where(
+            and(
+                eq(paymentRequests.state, "submitted"),
+                isNotNull(paymentRequests.ownerSig),
+            ),
+        );
+    if (!rows.length) return;
+    const { timestamp } = await client.getBlock({ blockNumber: safe });
+    for (const r of rows)
+        if (r.approvalDeadline! < timestamp)
+            await withPayment(db, r.accountId, r.requestId, async (tx, p) => {
                 if (p?.state === "submitted")
                     await failPayment(
                         tx,
                         p,
-                        `reverted onchain: ${r.transactionHash}`,
+                        p.reason ?? "not mined before the approval deadline",
                     );
             });
-        }
-    }
 }
 
 // -> failed, reservation released (D9). Call under withPayment's locks.

@@ -80,7 +80,7 @@ const llm = createLlm({
 
 const app = buildApp({
     db,
-    windowIndex: async () => 20_000n,
+    chainTime: async () => 20_000n * 86_400n,
     maxPerMinute: 10_000,
 });
 await app.listen({ port: 0, host: "127.0.0.1" });

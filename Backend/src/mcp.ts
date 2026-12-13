@@ -17,22 +17,23 @@ import {
 } from "./db/schema.js";
 import { AppError } from "./errors.js";
 import { agentForKey } from "./services/agentKeys.js";
+import { OWNER_REJECTED } from "./services/approvals.js";
 import { intakePayment, type Database } from "./services/intake.js";
 import { accountBalance } from "./services/ledger.js";
 
 export interface McpDeps {
     db: Database;
-    // Fixed window index = latest block.timestamp / 1 days (D5).
-    // Called only when a new request must be reserved: replaying a payment needs no node.
-    windowIndex: () => Promise<bigint>;
+    // Latest block.timestamp (D5).
+    // Called only when a new request must be decided: replaying a payment needs no node.
+    chainTime: () => Promise<bigint>;
     maxPerMinute: number;
     // From our own config (D24), never from a token contract: a fake token could call itself USDC.
     usdc?: string;
 }
 
-const ETH_ZERO = "0x" + "00".repeat(20);
+export const ETH_ZERO = "0x" + "00".repeat(20);
 // Unknown token: no symbol, no decimals.
-const tokenInfo = (deps: McpDeps, token: string) => {
+export const tokenInfo = (deps: { usdc?: string }, token: string) => {
     const t = token.toLowerCase();
     if (t === ETH_ZERO) return { symbol: "ETH", decimals: 18 };
     if (deps.usdc && t === deps.usdc.toLowerCase())
@@ -62,13 +63,14 @@ const fail = (m: string) => ({
 const MEANING: Record<string, string> = {
     queued: "Accepted. It will be sent on chain.",
     awaiting_approval:
-        "Needs the owner's approval. Do not retry; check later with get_payment.",
+        "Waiting for the owner's approval until approval_expires_at. Nothing is paid yet. Do not request it again; check later with get_payment.",
     rejected: "Refused by policy. Do not retry the same payment.",
     submitted: "Sent to the chain, not confirmed yet.",
     included: "In a block, waiting for confirmations.",
     confirmed: "Done.",
     failed: "Failed. Nothing was paid.",
-    expired: "The owner did not approve in time. Nothing was paid.",
+    expired:
+        "The owner did not approve in time. Nothing was paid. Do not request it again unless you are told to.",
     received: "Being processed. Check again with get_payment.",
 };
 
@@ -240,7 +242,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                         amount: BigInt(i.amount),
                         purpose: i.purpose,
                     },
-                    deps.windowIndex,
+                    deps.chainTime,
                 );
                 return view(p, a.address);
             },
@@ -271,12 +273,23 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
     return server;
 }
 
+function meaning(p: typeof paymentRequests.$inferSelect) {
+    if (p.state === "rejected" && p.reason === OWNER_REJECTED)
+        return "The owner refused it. Nothing was paid. Do not request it again.";
+    if (p.state === "queued" && p.ownerSig)
+        return "The owner approved it. It will be sent on chain.";
+    return MEANING[p.state];
+}
+
 function view(p: typeof paymentRequests.$inferSelect, account: string) {
     return {
         payment_id: p.id,
         state: p.state,
         reason: p.reason,
-        meaning: MEANING[p.state],
+        meaning: meaning(p),
+        ...(p.state === "awaiting_approval" && {
+            approval_expires_at: p.approvalExpiresAt,
+        }),
         account,
         token: p.token,
         recipient: p.recipient,

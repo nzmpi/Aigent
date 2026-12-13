@@ -170,8 +170,9 @@ try {
         pw: PW,
     };
     let k = 0;
-    const windowIndex = async () =>
-        (await pub.getBlock({ blockTag: "latest" })).timestamp / 86_400n;
+    const chainTime = async () =>
+        (await pub.getBlock({ blockTag: "latest" })).timestamp;
+    const windowIndex = async () => (await chainTime()) / 86_400n;
     const intake = async (amount = 1n, accountId = A, agentRow = agent.id) =>
         intakePayment(
             db,
@@ -184,7 +185,7 @@ try {
                 amount,
                 purpose: "test",
             },
-            await windowIndex(),
+            await chainTime(),
         );
     const row = async (id: string) =>
         (
