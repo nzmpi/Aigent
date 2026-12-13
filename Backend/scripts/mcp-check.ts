@@ -24,6 +24,7 @@ const mcp = (maxPerMinute: number) => ({
     db,
     windowIndex: async () => W,
     maxPerMinute,
+    usdc: undefined as string | undefined,
 });
 const start = async (
     max: number,
@@ -184,6 +185,70 @@ try {
             p2.allowed_recipients.join() === X &&
             !("hard_ceiling" in pu),
         "get_policy: per-token caps and recipients",
+    );
+
+    // Symbol and decimals come from our config: ETH always, USDC only when `usdc` is set (any letter case).
+    ok(
+        pu.symbol === undefined && pu.decimals === undefined,
+        "no USDC_ADDRESS: token has no symbol",
+    );
+    const D = await mkAgent("d", 1);
+    const AB = "0x" + "ab".repeat(20);
+    await db.insert(s.accountPolicies).values([
+        {
+            accountId: D.accts[0].id,
+            token: ETH,
+            allowed: true,
+            maxPerPayment: "1",
+            maxPerWindow: "1",
+        },
+        {
+            accountId: D.accts[0].id,
+            token: AB,
+            allowed: true,
+            maxPerPayment: "1",
+            maxPerWindow: "1",
+        },
+    ]);
+    const withUsdc = await start(10_000, { usdc: "0x" + "AB".repeat(20) });
+    try {
+        const cd = new Client({ name: "check", version: "1.0.0" });
+        await cd.connect(
+            new StreamableHTTPClientTransport(withUsdc.url, {
+                requestInit: { headers: { Authorization: `Bearer ${D.key}` } },
+            }),
+        );
+        clients.push(cd);
+        const dp = (await call(cd, "get_policy", {})).data.tokens;
+        const db2 = (await call(cd, "get_balance", {})).data.balances;
+        const by = (
+            l: { token: string; symbol?: string; decimals?: number }[],
+            tk: string,
+        ) => l.find((x) => x.token === tk)!;
+        ok(
+            by(dp, AB).symbol === "USDC" &&
+                by(dp, AB).decimals === 6 &&
+                by(dp, ETH).symbol === "ETH" &&
+                by(dp, ETH).decimals === 18 &&
+                by(db2, AB).symbol === "USDC" &&
+                by(db2, ETH).decimals === 18,
+            "symbol and decimals: USDC (case-insensitive) and ETH, in both tools",
+        );
+        const cu = await connect(A.key); // A's tokens are on the main server: unknown there
+        ok(
+            by((await call(cu, "get_policy", {})).data.tokens, T2).symbol ===
+                undefined,
+            "unknown token: no symbol",
+        );
+    } finally {
+        await withUsdc.app.close();
+    }
+    // The ETH policy of D does not show under A, and the main server knows ETH without config.
+    ok(
+        (await call(await connect(D.key), "get_policy", {})).data.tokens.find(
+            (x: { token: string }) => x.token === ETH,
+        ).symbol === "ETH",
+        "no USDC_ADDRESS: ETH still has a symbol",
     );
 
     // request_payment: queued, idempotent repeat, over cap -> awaiting_approval.
