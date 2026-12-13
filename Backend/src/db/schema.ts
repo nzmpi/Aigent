@@ -24,17 +24,25 @@ const createdAt = () =>
 const updatedAt = () =>
     timestamp("updated_at", { withTimezone: true }).notNull().defaultNow();
 
-export const agents = pgTable("agents", {
-    id: uuid("id").primaryKey().defaultRandom(),
-    // bytes32 used in the factory salt (D15) and in requestId (D2).
-    agentId: text("agent_id").notNull().unique(),
-    name: text("name").notNull(),
-    // The only owner whose AccountCreated the watcher records for this agent. Null = none recorded.
-    owner: text("owner"),
-    // sha256 hex of the agent's MCP API key (D10). One key per agent; null = no key (revoked).
-    apiKeyHash: text("api_key_hash").unique(),
-    createdAt: createdAt(),
-});
+export const agents = pgTable(
+    "agents",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        // bytes32 used in the factory salt (D15) and in requestId (D2).
+        agentId: text("agent_id").notNull().unique(),
+        name: text("name").notNull(),
+        // The only owner whose AccountCreated the watcher records for this agent. Null = none recorded.
+        owner: text("owner"),
+        // sha256 hex of the agent's MCP API key (D10). One key per agent; null = no key (revoked).
+        apiKeyHash: text("api_key_hash").unique(),
+        // How long the owner has to approve a request. Applies to requests made after a change.
+        approvalTtlSeconds: integer("approval_ttl_seconds")
+            .notNull()
+            .default(900),
+        createdAt: createdAt(),
+    },
+    (t) => [check("agents_approval_ttl_pos", sql`${t.approvalTtlSeconds} > 0`)],
+);
 
 // One AgentAccount contract. An agent can have several (D15).
 export const accounts = pgTable(
@@ -124,6 +132,19 @@ export const paymentRequests = pgTable(
         reason: text("reason"),
         // Set while the amount is reserved in reservations (queued and later).
         windowIndex: bigint("window_index", { mode: "bigint" }),
+        // Set once, on the move to awaiting_approval. The intent the owner signs is this row's account, token,
+        // recipient, amount and requestId plus approvalDeadline (chain time, seconds); none of them ever changes.
+        approvalDeadline: bigint("approval_deadline", { mode: "bigint" }),
+        // Last moment the backend accepts the signature (database clock). Earlier than approvalDeadline.
+        approvalExpiresAt: timestamp("approval_expires_at", {
+            withTimezone: true,
+        }),
+        // Set with the move to queued: the payment goes through payWithApproval (D3). Anyone holding it can send
+        // the payment until approvalDeadline (D19): never log it or show it to the agent.
+        ownerSig: text("owner_sig"),
+        // Deadline (chain time, seconds) of the intent sent onchain, pay() or payWithApproval. Set with the move to
+        // submitted. Until a confirmed block is past it, the payment can still happen, even after a revert.
+        signedDeadline: bigint("signed_deadline", { mode: "bigint" }),
         createdAt: createdAt(),
         updatedAt: updatedAt(),
     },
@@ -136,6 +157,10 @@ export const paymentRequests = pgTable(
         check(
             "payment_requests_state_chk",
             sql`${t.state} in ('received','queued','awaiting_approval','rejected','expired','submitted','included','confirmed','failed')`,
+        ),
+        check(
+            "payment_requests_approval_chk",
+            sql`(${t.state} <> 'awaiting_approval' and ${t.ownerSig} is null) or (${t.approvalDeadline} is not null and ${t.approvalExpiresAt} is not null)`,
         ),
         check("payment_requests_amount_pos", sql`${t.amount} > 0`),
     ],

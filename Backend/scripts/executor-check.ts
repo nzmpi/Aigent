@@ -170,8 +170,9 @@ try {
         pw: PW,
     };
     let k = 0;
-    const windowIndex = async () =>
-        (await pub.getBlock({ blockTag: "latest" })).timestamp / 86_400n;
+    const chainTime = async () =>
+        (await pub.getBlock({ blockTag: "latest" })).timestamp;
+    const windowIndex = async () => (await chainTime()) / 86_400n;
     const intake = async (amount = 1n, accountId = A, agentRow = agent.id) =>
         intakePayment(
             db,
@@ -184,7 +185,7 @@ try {
                 amount,
                 purpose: "test",
             },
-            await windowIndex(),
+            await chainTime(),
         );
     const row = async (id: string) =>
         (
@@ -423,18 +424,84 @@ try {
     await confirm();
     ok((await row(p5.id)).state === "confirmed", "gap: payment confirmed");
 
-    // 6. Our own tx reverts (cap lowered onchain after intake): failed, reservation released.
-    const p6 = await intake(50n);
-    await setCap(10n);
-    await submitQueued(db, pub, o, log);
+    // 6. Our own tx reverts (cap lowered onchain after intake). Its signature is public and can still pay, so the
+    // request stays submitted and reserved until a confirmed block is past the signed deadline.
+    const reserved = async (accountId: string, w?: bigint) => {
+        const [r] = await db
+            .select()
+            .from(s.reservations)
+            .where(
+                and(
+                    eq(s.reservations.accountId, accountId),
+                    eq(s.reservations.token, U),
+                    eq(s.reservations.windowIndex, w ?? (await windowIndex())),
+                ),
+            );
+        return BigInt(r?.reserved ?? 0);
+    };
+    const revert = async (amount: bigint) => {
+        const p = await intake(amount);
+        const held = await reserved(A, p.windowIndex!);
+        await setCap(10n);
+        // Bumped once, so the mined hash is the second one.
+        await test.setAutomine(false);
+        await submitQueued(db, pub, o, log);
+        await tendRelayers(db, pub, { ...o, stuckMs: 0 }, log);
+        await test.setAutomine(true);
+        await confirm();
+        await setCap(100n);
+        await confirm(); // the policy mirror too
+        const r = await row(p.id);
+        const t = await txOf(p.id);
+        const [i] = decodeFunctionData({ abi: acctAbi, data: t.data as Hex })
+            .args as [{ deadline: bigint }];
+        ok(
+            r.state === "submitted" &&
+                t.hashes.length === 2 &&
+                r.reason === `reverted onchain: ${t.hashes[1]}` &&
+                r.signedDeadline === i.deadline &&
+                (await reserved(A, p.windowIndex!)) === held,
+            "revert of our hash: submitted, signed deadline stored, reservation kept",
+        );
+        return { p, held, data: t.data as Hex, deadline: i.deadline };
+    };
+    // 6a. A stranger sends the published signature in time.
+    const r6 = await revert(50n);
+    const bal6 = await accountBalance(db, A, U);
+    await pub.waitForTransactionReceipt({
+        hash: await W.sendTransaction({ to: acct, data: r6.data }),
+    });
     await confirm();
-    const f6 = await row(p6.id);
+    await watch();
+    const c6 = await row(r6.p.id);
     ok(
-        f6.state === "failed" &&
-            f6.reason?.includes((await txOf(p6.id)).hashes[0]),
-        "revert of our hash: failed",
+        c6.state === "confirmed" &&
+            c6.windowIndex === r6.p.windowIndex &&
+            (await reserved(A, r6.p.windowIndex!)) === r6.held &&
+            (await accountBalance(db, A, U)) === bal6 - 50n,
+        "revert, then paid in time: confirmed, reservation kept, posted once",
     );
-    await setCap(100n);
+    // 6b. Nobody does. Only a confirmed block past the deadline fails it.
+    const f6 = await revert(50n);
+    await test.setNextBlockTimestamp({ timestamp: f6.deadline });
+    await mine(CONF + 1);
+    await test.setNextBlockTimestamp({ timestamp: f6.deadline + 100n });
+    await mine(1);
+    await watch();
+    ok(
+        (await row(f6.p.id)).state === "submitted" &&
+            (await reserved(A, f6.p.windowIndex!)) === f6.held,
+        "deadline passed only in an unconfirmed block: still submitted",
+    );
+    await confirm();
+    await watch();
+    const g6 = await row(f6.p.id);
+    ok(
+        g6.state === "failed" &&
+            g6.reason?.startsWith("reverted onchain") &&
+            (await reserved(A, f6.p.windowIndex!)) === f6.held - 50n,
+        "deadline passed in a confirmed block: failed, reservation released once",
+    );
 
     // 7. Received-sweep: a request left in `received` (crash after the insert) is finished.
     const [stale] = await db
@@ -473,6 +540,40 @@ try {
         "deadline: claim after the window ends -> failed, no Paid",
     );
 
+    // 8b. Reverted just before midnight, failed after it: the old window gets its amount back, the new one is
+    // untouched and has its full cap from the first second.
+    const day8 = await windowIndex();
+    await test.setNextBlockTimestamp({
+        timestamp: (day8 + 1n) * 86_400n - 600n,
+    });
+    await mine(1);
+    const r8 = await revert(50n);
+    ok(
+        r8.p.windowIndex === day8 && r8.deadline === (day8 + 1n) * 86_400n - 1n,
+        "near midnight: signed deadline is the end of the reserved window",
+    );
+    await test.setNextBlockTimestamp({
+        timestamp: (day8 + 1n) * 86_400n,
+    });
+    await mine(1);
+    const n8 = await intake(60n);
+    ok(
+        (await row(r8.p.id)).state === "submitted" &&
+            n8.state === "queued" &&
+            (await reserved(A, day8 + 1n)) === 60n,
+        "new window: the held amount does not count there",
+    );
+    await confirm();
+    ok(
+        (await row(r8.p.id)).state === "failed" &&
+            (await reserved(A, day8)) === r8.held - 50n &&
+            (await reserved(A, day8 + 1n)) === 60n,
+        "failed after midnight: released in the old window only",
+    );
+    await submitQueued(db, pub, o, log);
+    await confirm();
+    ok((await row(n8.id)).state === "confirmed", "new window: paid");
+
     // 9. An account with no valid session key: the claim fails and is retried with backoff.
     const agentId2 = keccak256(toHex("agent-y"));
     const [agent2] = await db
@@ -497,19 +598,6 @@ try {
         .select()
         .from(s.accounts)
         .where(eq(s.accounts.address, acct2.toLowerCase()));
-    const reserved = async (accountId: string) => {
-        const [r] = await db
-            .select()
-            .from(s.reservations)
-            .where(
-                and(
-                    eq(s.reservations.accountId, accountId),
-                    eq(s.reservations.token, U),
-                    eq(s.reservations.windowIndex, await windowIndex()),
-                ),
-            );
-        return BigInt(r?.reserved ?? 0);
-    };
     const res0 = await reserved(acc2.id);
     const nonces = async () =>
         JSON.stringify(
@@ -608,6 +696,33 @@ try {
     );
     await confirm();
     ok((await row(p10.id)).state === "confirmed", "session key: confirmed");
+
+    // 10b. The migration reads the signed deadline of existing payments from their calldata, pay() and bumped ones.
+    const deadlines = async () =>
+        JSON.stringify(
+            (
+                await db
+                    .select({
+                        id: s.paymentRequests.id,
+                        d: sql<string>`${s.paymentRequests.signedDeadline}::text`,
+                    })
+                    .from(s.paymentRequests)
+                    .orderBy(s.paymentRequests.id)
+            ).filter((r) => r.d !== null),
+        );
+    const stored = await deadlines();
+    await db.update(s.paymentRequests).set({ signedDeadline: null });
+    await db.execute(
+        sql.raw(
+            readFileSync("drizzle/0007_signed_deadline.sql", "utf8").split(
+                "--> statement-breakpoint",
+            )[1],
+        ),
+    );
+    ok(
+        stored.length > 1000 && (await deadlines()) === stored,
+        "migration: signed deadlines rebuilt from the calldata",
+    );
 
     // 11. A queued request without windowIndex is never signed: the claim fails with a clear error.
     const [noWin] = await db

@@ -43,6 +43,20 @@
       "when": 1797079510350,
       "tag": "0005_mcp_api_key",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797180504596,
+      "tag": "0006_approvals",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797181903292,
+      "tag": "0007_signed_deadline",
+      "breakpoints": true
     }
   ]
 }

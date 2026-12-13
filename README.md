@@ -36,6 +36,27 @@ Stop: `docker compose down` (add `-v` to wipe the DB).
 The backend serves MCP (Streamable HTTP, stateless) at `POST http://127.0.0.1:3000/mcp`, with `Authorization: Bearer <agent key>`. Create an agent and its key (printed once; a new key replaces the old one): `cd Backend && npm run agent-key -- <agentId 0x+64hex> <name> <owner address>`.
 Revoke a key by clearing it: `update agents set api_key_hash = null where agent_id = '<agentId>';`. Limit: `MCP_RATE_LIMIT_PER_MINUTE` per IP.
 
+## Approvals API
+
+For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approving needs the owner's signature. `Host` and `Origin` must be localhost, and browser calls from another port or site are refused (`Sec-Fetch-Site`), so the dashboard goes through its dev-server proxy.
+
+| Call | Result |
+|---|---|
+| `GET /` | `approvals[]` waiting for the owner, next to expire first |
+| `GET /:id` | one request, plus `simulation` (current balance before and after, or the revert) and `typed_data` for `eth_signTypedData_v4` |
+| `POST /:id/approve` `{"signature":"0x.."}` | `queued`; errors: `bad_signature` 400, `expired`, `not_pending`, `simulation_failed` 409 |
+| `POST /:id/reject` | `rejected` |
+
+`untrusted_purpose` is the agent's own text: show it as plain text only.
+
+Settings, changed only by someone with access to the database:
+
+```sh
+cd Backend
+npm run approval-settings -- ttl <agentId> <seconds>                            # time to approve, default 900, max 86400 (24 h)
+npm run approval-settings -- ceiling <account> <token> <smallest units | none>  # above it: rejected, the owner is not asked
+```
+
 ## Deploy to local anvil
 
 After `docker compose up -d`. Keys are anvil's public default dev accounts (see `docker compose logs anvil`); never use real keys.
@@ -72,5 +93,5 @@ npm run demo-server    # terminal 1: server + watcher + executor
 npm run demo-agent -- "Pay 25 USDC to 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC for dataset storage."   # terminal 2
 ```
 
-`demo-setup` uses anvil's public test mnemonic and writes the secrets it generates (agent API key, key-store password) to `Backend/.demo.env` (gitignored, mode 600); it needs an empty database, so a second run starts with `docker compose down -v` (plain `docker compose down` wipes anvil but keeps the database). Allowlisted recipients: `0x3C44...93BC` and `0x90F7...b906`. A payment over 100 USDC ends in `awaiting_approval` and the agent reports it (approval is built in M5). Amounts are in smallest units: 25 USDC is 25000000.
+`demo-setup` uses anvil's public test mnemonic and writes the secrets it generates (agent API key, key-store password) to `Backend/.demo.env` (gitignored, mode 600); it needs an empty database, so a second run starts with `docker compose down -v` (plain `docker compose down` wipes anvil but keeps the database). Allowlisted recipients: `0x3C44...93BC` and `0x90F7...b906`. A payment over 100 USDC ends in `awaiting_approval` and the agent reports it (see Approvals API). Amounts are in smallest units: 25 USDC is 25000000.
 

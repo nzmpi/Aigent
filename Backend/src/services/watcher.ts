@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import {
     ContractFunctionZeroDataError,
     erc20Abi,
@@ -18,6 +18,7 @@ import {
     relayerTxs,
     reservations,
 } from "../db/schema.js";
+import { errLog } from "../errors.js";
 import type { Database } from "./intake.js";
 import { reconcileOnce } from "./reconcile.js";
 import {
@@ -60,6 +61,15 @@ export interface WatchOpts {
 
 type Payment = typeof paymentRequests.$inferSelect;
 
+// Does this Paid event pay exactly what the request asked for?
+const pays = (
+    a: { token?: string; recipient?: string; amount?: bigint },
+    p: Payment,
+) =>
+    a.token?.toLowerCase() === p.token &&
+    a.recipient?.toLowerCase() === p.recipient &&
+    a.amount === BigInt(p.amount);
+
 // One transition = one DB transaction. Lock order as intake: account row, then request row.
 export const withPayment = (
     db: Database,
@@ -98,7 +108,7 @@ const setPayment = (
 
 /**
  * One pass. Blocks up to `head - confirmations` are final: their events post to the ledger, update the
- * policy/recipient mirror, confirm payments and fail reverted ones, then the cursor moves. The unconfirmed
+ * policy/recipient mirror, confirm payments and fail those past their signed deadline, then the cursor moves. The unconfirmed
  * tail (the reorg overlap) is re-read every pass and only moves payments submitted <-> included (D9).
  * Every effect is idempotent, so a crash before the cursor save just replays.
  */
@@ -146,6 +156,7 @@ export async function watchOnce(
         });
         for (const l of logs) await applyFinal(c, l);
         await failReverted(db, client, known, cursor + 1n, safe);
+        await failLapsed(db, client, safe);
         await db
             .insert(chainCursors)
             .values({ name: CURSOR, block: safe })
@@ -167,9 +178,10 @@ export async function watchOnce(
             const accountId = known.get(l.address.toLowerCase());
             if (!accountId || l.removed) continue;
             const requestId = l.args.requestId!.toLowerCase();
-            seen.add(accountId + requestId);
             await withPayment(db, accountId, requestId, async (tx, p) => {
-                if (p?.state === "submitted")
+                if (!p || !pays(l.args, p)) return;
+                seen.add(accountId + requestId);
+                if (p.state === "submitted")
                     await setPayment(tx, p.id, { state: "included" });
             });
         }
@@ -409,11 +421,20 @@ async function applyFinal(c: Ctx, l: EventLog) {
                     );
                     return post(tx, { ...m, sourceKey });
                 }
-                if (p.state === "submitted" || p.state === "included")
-                    await setPayment(tx, p.id, { state: "confirmed" });
-                else if (p.state !== "confirmed")
+                // Any state: a signature can be sent by anyone (D19), so the chain has the last word. But only if it
+                // paid what the request says.
+                const same = pays(a, p);
+                if (same && p.state !== "confirmed")
+                    await setPayment(tx, p.id, {
+                        state: "confirmed",
+                        reason: null,
+                    });
+                if (
+                    !same ||
+                    !["submitted", "included", "confirmed"].includes(p.state)
+                )
                     console.error(
-                        `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}`,
+                        `watcher: Paid ${sourceKey} for payment ${p.id} in state ${p.state}${same ? "" : ", but token, recipient or amount differ: state not changed"}`,
                     );
                 // The ledger follows the chain whatever the request state says.
                 await post(tx, {
@@ -427,7 +448,10 @@ async function applyFinal(c: Ctx, l: EventLog) {
     }
 }
 
-// A reverted pay/payWithApproval of a submitted payment: failed, reservation released (D9).
+// A reverted tx of a submitted payment, pay() or payWithApproval: only the reason is set. The revert left the
+// signature public and unused, so anyone can still pay with it until its deadline. Calling it failed would invite
+// a second request for the same payment, and releasing the reservation would hide a late Paid from the window cap.
+// failLapsed does both later.
 async function failReverted(
     db: Database,
     client: PublicClient,
@@ -463,15 +487,37 @@ async function failReverted(
                 );
             if (!ours) continue;
             await withPayment(db, accountId, ours.requestId, async (tx, p) => {
-                if (p?.state === "submitted")
-                    await failPayment(
-                        tx,
-                        p,
-                        `reverted onchain: ${r.transactionHash}`,
-                    );
+                if (p?.state !== "submitted") return;
+                await setPayment(tx, p.id, {
+                    reason: `reverted onchain: ${r.transactionHash}`,
+                });
             });
         }
     }
+}
+
+// Submitted payments with no Paid up to `safe`, once that block is past their signed deadline: they can never pay
+// now, so they fail and release their reservation (D9). In SQL a missing deadline is never past.
+async function failLapsed(db: Database, client: PublicClient, safe: bigint) {
+    const { timestamp } = await client.getBlock({ blockNumber: safe });
+    const rows = await db
+        .select()
+        .from(paymentRequests)
+        .where(
+            and(
+                eq(paymentRequests.state, "submitted"),
+                lt(paymentRequests.signedDeadline, timestamp),
+            ),
+        );
+    for (const r of rows)
+        await withPayment(db, r.accountId, r.requestId, async (tx, p) => {
+            if (p?.state === "submitted")
+                await failPayment(
+                    tx,
+                    p,
+                    p.reason ?? "not mined before the signed deadline",
+                );
+        });
 }
 
 // -> failed, reservation released (D9). Call under withPayment's locks.
@@ -514,7 +560,7 @@ export function startWatcher(
                 await reconcileOnce(db, client, o.usdc, log);
             }
         } catch (e) {
-            log.error(e);
+            log.error(errLog(e));
         } finally {
             running = false;
         }

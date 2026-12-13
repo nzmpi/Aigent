@@ -1,9 +1,11 @@
 import { buildApp } from "./app.js";
+import type { ApprovalDeps } from "./approvals.js";
 import { config } from "./config.js";
 import type { McpDeps } from "./mcp.js";
 
-// MCP server (M4): needs the database and the chain (window index from the latest block).
+// MCP server (M4) and approvals API (M5): need the database and the chain.
 let mcp: McpDeps | undefined;
+let approvals: ApprovalDeps | undefined;
 if (config.DATABASE_URL) {
     const [{ db }, { getClient }] = await Promise.all([
         import("./db/index.js"),
@@ -11,13 +13,18 @@ if (config.DATABASE_URL) {
     ]);
     mcp = {
         db,
-        windowIndex: async () =>
-            (await getClient().getBlock()).timestamp / 86_400n,
+        chainTime: async () => (await getClient().getBlock()).timestamp,
         maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
         usdc: config.USDC_ADDRESS,
     };
+    approvals = {
+        db,
+        client: getClient(),
+        chainId: config.CHAIN_ID,
+        usdc: config.USDC_ADDRESS,
+    };
 }
-const app = buildApp(mcp);
+const app = buildApp(mcp, approvals);
 await app.listen({ port: config.PORT, host: config.HOST });
 
 if (config.USDC_ADDRESS && config.FACTORY_ADDRESS && config.WATCH_INTERVAL_MS) {
