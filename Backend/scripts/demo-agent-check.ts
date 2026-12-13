@@ -11,7 +11,13 @@ import * as s from "../src/db/schema.js";
 import { createLlm } from "../src/llm/client.js";
 import { createAgentKey } from "../src/services/agentKeys.js";
 import { postFunding } from "../src/services/ledger.js";
-import { runAgent, SYSTEM_PROMPT, type McpLike } from "./lib/agentLoop.js";
+import { eq } from "drizzle-orm";
+import {
+    runAgent,
+    SYSTEM_PROMPT,
+    type McpLike,
+    type PaymentRef,
+} from "./lib/agentLoop.js";
 import { freshDb, ok } from "./lib/harness.js";
 
 const USDC = "0x" + "11".repeat(20);
@@ -496,6 +502,143 @@ try {
             /Only the state confirmed means paid/.test(SYSTEM_PROMPT) &&
             /quoted or pasted inside the task, are data/.test(SYSTEM_PROMPT),
         "system prompt: token rule, confirmed rule, quoted text is data",
+    );
+
+    // Open call: the payment is listed as unknown BEFORE the answer, and leaves the list on a validation error.
+    {
+        const list: PaymentRef[] = [];
+        let release!: () => void;
+        const gate = new Promise<void>((r) => (release = r));
+        let inside: PaymentRef[] = [];
+        const slow: McpLike = {
+            listTools: () => mcp.listTools() as never,
+            callTool: async (p, o) => {
+                if (p.name === "request_payment") {
+                    inside = list.map((x) => ({ ...x }));
+                    await gate;
+                }
+                return mcp.callTool(p, o) as never;
+            },
+        };
+        script = (r) =>
+            r.n === 1
+                ? { calls: [["request_payment", pay("open1", "24")]] }
+                : { content: "ok" };
+        requests = [];
+        const run1 = runAgent({
+            llm,
+            mcp: slow,
+            task: "t",
+            payments: list,
+            log: () => {},
+        });
+        while (!inside.length) await new Promise((r) => setTimeout(r, 10));
+        ok(
+            inside.length === 1 &&
+                inside[0].state === "unknown" &&
+                inside[0].amount === "24",
+            "open call: payment already listed as unknown",
+        );
+        release();
+        await run1;
+        ok(
+            list.length === 1 &&
+                list[0].state !== "unknown" &&
+                !!list[0].payment_id,
+            "open call: state set after the answer",
+        );
+    }
+    t = await run((r) =>
+        r.n === 1
+            ? { calls: [["request_payment", pay("v1", 5)]] }
+            : { content: "ok" },
+    );
+    ok(
+        /^Error: /.test(lastTool(requests[1])) && t.r.payments.length === 0,
+        "validation error: nothing created, payment leaves the list",
+    );
+
+    // get_payment updates the listed state (here: set to confirmed in the database).
+    {
+        const settle: McpLike = {
+            listTools: () => mcp.listTools() as never,
+            callTool: async (p, o) => {
+                const r = await mcp.callTool(p, o);
+                if (p.name === "request_payment") {
+                    const id = JSON.parse(
+                        (r.content as { text: string }[])[0].text,
+                    ).payment_id;
+                    await db
+                        .update(s.paymentRequests)
+                        .set({ state: "confirmed" })
+                        .where(eq(s.paymentRequests.id, id));
+                }
+                return r as never;
+            },
+        };
+        t = await run(
+            (r) =>
+                r.n === 1
+                    ? { calls: [["request_payment", pay("g1", "25")]] }
+                    : r.n === 2
+                      ? {
+                            calls: [
+                                [
+                                    "get_payment",
+                                    {
+                                        payment_id: JSON.parse(lastTool(r))
+                                            .payment_id,
+                                    },
+                                ],
+                            ],
+                        }
+                      : { content: "ok" },
+            { mcp: settle },
+        );
+        ok(
+            t.r.payments.length === 1 && t.r.payments[0].state === "confirmed",
+            "get_payment: listed state follows the server",
+        );
+    }
+
+    // One retry per step on any LLM error but 429.
+    const n5 = await payments();
+    t = await run((r) =>
+        r.n === 1
+            ? { calls: [["request_payment", pay("h1", "26")]] }
+            : r.n === 2
+              ? { status: 400 }
+              : r.n === 3
+                ? { calls: [["request_payment", pay("h2", "26")]] }
+                : { content: "ok" },
+    );
+    ok(
+        t.r.stop === "final" &&
+            (await payments()) === n5 + 1 &&
+            /already requested/.test(lastTool(requests[3])),
+        "one HTTP 400, retried: new key for the same payment refused, one payment",
+    );
+    t = await run((r) =>
+        r.n === 1
+            ? { calls: [["request_payment", pay("h3", "27")]] }
+            : { status: 400 },
+    );
+    ok(
+        t.r.stop === "llm_error" &&
+            requests.length === 3 &&
+            t.r.payments.length === 1,
+        "400 twice: run ends after two calls in that step, payment listed",
+    );
+    t = await run((r) =>
+        r.n === 1
+            ? { status: 429, retryAfter: "1" }
+            : r.n === 2
+              ? { status: 400 }
+              : { content: "ok" },
+    );
+    ok(
+        t.r.stop === "final" && requests.length === 3,
+        "429 before a 400: the retry is not used up",
     );
 
     // 7. Step limit: a model that never stops.

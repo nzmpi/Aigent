@@ -8,7 +8,7 @@ import {
     StreamableHTTPClientTransport,
 } from "@modelcontextprotocol/client";
 import { createLlm } from "../src/llm/client.js";
-import { runAgent } from "./lib/agentLoop.js";
+import { runAgent, type PaymentRef } from "./lib/agentLoop.js";
 
 const task = process.argv.slice(2).join(" ").trim();
 const key = process.env.AGENT_API_KEY?.trim();
@@ -25,34 +25,56 @@ const secrets = [key, process.env.LLM_API_KEY?.trim()].filter(
 const redact = (s: string) =>
     secrets.reduce((a, k) => a.replaceAll(k, "***"), s);
 
-const mcp = new Client({ name: "demo-agent", version: "0.1.0" });
-await mcp.connect(
-    new StreamableHTTPClientTransport(
-        new URL(process.env.MCP_URL ?? "http://127.0.0.1:3000/mcp"),
-        { requestInit: { headers: { Authorization: `Bearer ${key}` } } },
-    ),
-);
-const r = await runAgent({
-    llm: createLlm({
-        baseUrl: process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1",
-        model,
-        apiKey: process.env.LLM_API_KEY,
-    }),
-    mcp,
-    task,
-    maxSteps: Number(process.env.AGENT_MAX_STEPS) || 10,
-    maxWaitMs: Number(process.env.AGENT_MAX_WAIT_MS) || 60_000,
-    log: (l) => console.log(redact(l)),
-});
-// Every ending lists the payments sent: the model's words are not proof of payment.
-for (const p of r.payments)
-    console.log(
-        `payment ${p.payment_id ?? "(id lost)"}: ${p.state}, amount ${p.amount} of ${p.token} to ${p.recipient}${p.state === "confirmed" ? "" : "  <- NOT confirmed"}`,
+const payments: PaymentRef[] = [];
+// One ending for every way out: lists the payments sent (the model's words are not proof of payment).
+function finish(line: string, code: number): never {
+    for (const p of payments)
+        console.log(
+            redact(
+                `payment ${p.payment_id ?? "(id lost)"}: ${p.state}, amount ${p.amount} of ${p.token} to ${p.recipient}${p.state === "confirmed" ? "" : "  <- NOT confirmed"}`,
+            ),
+        );
+    console.log(redact(line));
+    process.exit(code);
+}
+const stopped = (why: string, extra = "") =>
+    `stopped: ${why}${extra}. ${payments.length ? "Check the payments above before you run again." : "No payment was sent."}`;
+process.on("SIGINT", () => finish(stopped("interrupted"), 130));
+
+try {
+    const mcp = new Client({ name: "demo-agent", version: "0.1.0" });
+    await mcp.connect(
+        new StreamableHTTPClientTransport(
+            new URL(process.env.MCP_URL ?? "http://127.0.0.1:3000/mcp"),
+            { requestInit: { headers: { Authorization: `Bearer ${key}` } } },
+        ),
     );
-console.log(
-    r.stop === "final"
-        ? `done: the model finished, ${r.steps} steps, ${r.tokens} tokens. Only "confirmed" payments are paid.`
-        : `stopped: ${r.stop} (${r.error}), ${r.steps} steps, ${r.tokens} tokens. ${r.payments.length ? "Check the payments above before you run again." : "No payment was sent."}`,
-);
-await mcp.close().catch(() => {});
-process.exit(r.stop === "final" ? 0 : 2);
+    const r = await runAgent({
+        llm: createLlm({
+            baseUrl: process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1",
+            model,
+            apiKey: process.env.LLM_API_KEY,
+        }),
+        mcp,
+        task,
+        payments,
+        maxSteps: Number(process.env.AGENT_MAX_STEPS) || 10,
+        maxWaitMs: Number(process.env.AGENT_MAX_WAIT_MS) || 60_000,
+        log: (l) => console.log(redact(l)),
+    });
+    await mcp.close().catch(() => {});
+    finish(
+        r.stop === "final"
+            ? `done: the model finished, ${r.steps} steps, ${r.tokens} tokens. Only "confirmed" payments are paid.`
+            : stopped(
+                  r.stop,
+                  ` (${r.error}), ${r.steps} steps, ${r.tokens} tokens`,
+              ),
+        r.stop === "final" ? 0 : 2,
+    );
+} catch (e) {
+    finish(
+        stopped("error", ` (${e instanceof Error ? e.message : String(e)})`),
+        2,
+    );
+}

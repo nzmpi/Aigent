@@ -43,6 +43,9 @@ export type AgentOpts = {
     mcp: McpLike;
     task: string;
     maxSteps?: number;
+    // Filled while the run goes: a payment is listed (as unknown) BEFORE its call is sent, so a caller
+    // that stops the run at any moment (Ctrl-C, exception) still sees it. Default: a new array.
+    payments?: PaymentRef[];
     // Longest 429 wait. A longer retry-after (a daily limit) ends the run instead of stalling it.
     maxWaitMs?: number;
     toolTimeoutMs?: number;
@@ -122,7 +125,7 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
     // Payments requested in this run: idempotency_key -> arguments; signatures of the ones that may exist.
     const keys = new Map<string, Record<string, unknown>>();
     const made = new Set<string>();
-    const payments: PaymentRef[] = [];
+    const payments = o.payments ?? [];
     let tokens = 0;
 
     // Reads a payment answer and keeps its id and state.
@@ -157,6 +160,24 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
         let isError = false;
         let out: string;
         let unknown = false;
+        let ref: PaymentRef | undefined;
+        let added = false;
+        if (name === "request_payment") {
+            const key = String(args.idempotency_key);
+            ref = payments.find((p) => p.key === key);
+            if (!ref) {
+                added = true;
+                payments.push(
+                    (ref = {
+                        key,
+                        token: String(args.token),
+                        recipient: String(args.recipient),
+                        amount: String(args.amount),
+                        state: "unknown",
+                    }),
+                );
+            }
+        }
         try {
             const r = await o.mcp.callTool(
                 { name, arguments: args },
@@ -179,20 +200,11 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
         if (name === "request_payment" && (!isError || unknown)) {
             keys.set(String(args.idempotency_key), args);
             made.add(sig(args));
-            const key = String(args.idempotency_key);
-            let ref = payments.find((p) => p.key === key);
-            if (!ref)
-                payments.push(
-                    (ref = {
-                        key,
-                        token: String(args.token),
-                        recipient: String(args.recipient),
-                        amount: String(args.amount),
-                        state: "unknown",
-                    }),
-                );
             if (!isError) seen(out, ref);
         }
+        // The server's answer shows nothing was created (e.g. a validation error): not a payment.
+        if (ref && added && isError && !unknown)
+            payments.splice(payments.indexOf(ref), 1);
         if (name === "get_payment" && !isError)
             seen(
                 out,
@@ -203,7 +215,9 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
 
     for (let step = 1; step <= maxSteps; step++) {
         let res;
-        for (let waits = 0; ; waits++) {
+        let waits = 0;
+        let retried = false;
+        for (;;) {
             try {
                 res = await o.llm.chat({
                     messages,
@@ -217,7 +231,7 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
                 const msg = e instanceof Error ? e.message : String(e);
                 if (e instanceof LlmError && e.kind === "rate_limit") {
                     const ms = e.retryAfterMs ?? 10_000;
-                    if (ms > maxWait || waits >= 3) {
+                    if (ms > maxWait || waits++ >= 3) {
                         log(`stop: rate limited (${short(msg, 120)})`);
                         return {
                             stop: "llm_error",
@@ -232,13 +246,11 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
                     await sleep(ms);
                     continue;
                 }
-                // A model call has no side effects: one retry after a timeout is safe.
-                if (
-                    e instanceof LlmError &&
-                    e.kind === "timeout" &&
-                    waits < 1
-                ) {
-                    log("model timed out, trying once more");
+                // A model call moves no money, and the double-payment memory lives only in this run:
+                // one more try per step on any error but 429 (own flag; 429 waits do not use it up).
+                if (e instanceof LlmError && !retried) {
+                    retried = true;
+                    log(`model call failed (${e.kind}), trying once more`);
                     continue;
                 }
                 log(`stop: ${short(msg, 160)}`);
