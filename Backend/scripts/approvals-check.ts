@@ -1,8 +1,10 @@
 // Approvals on anvil + real Postgres, through the HTTP API: over-cap request -> owner signature -> payWithApproval
 // -> ledger, and every way to pay twice or pay something else. Needs `anvil`, `forge` and DATABASE_URL.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createServer as createHttpServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:net";
+import { inspect } from "node:util";
 import { eq, sql } from "drizzle-orm";
 import {
     createPublicClient,
@@ -33,10 +35,12 @@ import {
 } from "../src/services/approvals.js";
 import {
     executeOnce,
+    MAX_ATTEMPTS,
     submitQueued,
+    tendRelayers,
     type ExecOpts,
 } from "../src/services/executor.js";
-import { intakePayment, LANDING_SECONDS } from "../src/services/intake.js";
+import { intakePayment } from "../src/services/intake.js";
 import { createKey, importKey } from "../src/services/keystore.js";
 import { accountBalance } from "../src/services/ledger.js";
 import { watchOnce } from "../src/services/watcher.js";
@@ -74,12 +78,18 @@ for (let i = 0; ; i++) {
     }
 }
 
-const { db, drop } = await freshDb();
+const { db, url, drop } = await freshDb();
 const log = { error: (...a: unknown[]) => console.log("  log:", ...a) };
 const app = buildApp(undefined, {
     db,
     client: pub,
     chainId: foundry.id,
+});
+// What the API logs about failed requests.
+const logged: string[] = [];
+app.addHook("onRequest", async (req) => {
+    const error = (...a: unknown[]) => void logged.push(inspect(a));
+    Object.assign(req, { log: { ...req.log, error } });
 });
 try {
     const [funder, recipient, stranger] = (await test.request({
@@ -318,7 +328,8 @@ try {
     const p1 = await ask({ amount: 250n, purpose: "<b>pay me</b>" });
     ok(
         p1.state === "awaiting_approval" &&
-            p1.approvalDeadline! >= t0 + 900n + LANDING_SECONDS &&
+            p1.approvalDeadline! - t0 >= 1500n && // 15 min to approve + 10 min to land
+            p1.approvalDeadline! - t0 < 1530n &&
             Math.abs(p1.approvalExpiresAt!.getTime() - Date.now() - 900_000) <
                 30_000,
         "over cap: waits, expires in 15 min, chain deadline leaves time to land",
@@ -363,6 +374,12 @@ try {
             (await state(p1.id)) === "queued" &&
             (await jobsOf(p1.id)).length === 1,
         "approve: queued with one job",
+    );
+    ok(
+        !JSON.stringify([await get("/" + p1.id), await get()]).includes(
+            sig1.slice(2),
+        ),
+        "the API never returns the signature",
     );
     await execute();
     const call = decodeFunctionData({
@@ -461,7 +478,24 @@ try {
         ["foreign Host", { host: "evil.example" }],
     ] as const)
         ok((await post(rej, undefined, h)).status === 403, "403: " + name);
+    for (const site of ["same-site", "cross-site"])
+        ok(
+            (await post(rej, undefined, { "sec-fetch-site": site })).status ===
+                403,
+            `403: ${site} page, also on another localhost port`,
+        );
     ok((await state(p3.id)) === "awaiting_approval", "403s changed nothing");
+    for (const site of ["same-origin", "none"])
+        ok(
+            (
+                await app.inject({
+                    method: "GET",
+                    url: "/api/approvals",
+                    headers: { "sec-fetch-site": site },
+                })
+            ).statusCode === 200,
+            "passes: Sec-Fetch-Site " + site,
+        );
     const local = await app.inject({
         method: "GET",
         url: "/api/approvals",
@@ -503,7 +537,7 @@ try {
             (await post(q3.id + "/reject")).body.error === "expired",
         "approve or reject after expiry, before the sweep: 409",
     );
-    await sweepExpired(db);
+    await execute(); // the sweep is part of every executor pass
     ok(
         (await state(q3.id)) === "expired" &&
             (await accept(q3.id, sigQ)).body.error === "expired" &&
@@ -644,6 +678,11 @@ try {
         "new recipient flagged, ETH simulated",
     );
     await accept(p9.id);
+    const p9b = await ask({ token: zeroAddress, amount: 7n });
+    ok(
+        (await get("/" + p9b.id)).new_recipient === true,
+        "allowlisted for USDC only: new for ETH",
+    );
     const big = await ask({ amount: 10_000_000n });
     const dBig = await get("/" + big.id);
     ok(
@@ -789,6 +828,12 @@ try {
     await test.setNextBlockTimestamp({
         timestamp: y.p.approvalDeadline! + 1n,
     });
+    await mine(1);
+    await watch();
+    ok(
+        (await state(y.p.id)) === "submitted",
+        "deadline passed only in an unconfirmed block: still submitted",
+    );
     await confirm();
     ok(
         (await state(y.p.id)) === "failed" &&
@@ -812,6 +857,143 @@ try {
     ok(
         (await state(p12.id)) === "confirmed",
         "expired here but paid onchain by hand: confirmed",
+    );
+
+    // The same after a rejection.
+    const pr = await ask();
+    const sigR = await sign(pr.id);
+    await post(pr.id + "/reject");
+    const byHand = async (id: string, sig: Hex) => {
+        const i = approvalIntent(await getApproval(db, id));
+        await send(stranger, A.address, acctAbi, "payWithApproval", [i, sig]);
+        await confirm();
+    };
+    await byHand(pr.id, sigR);
+    ok(
+        (await state(pr.id)) === "confirmed",
+        "rejected here but paid onchain by hand: confirmed",
+    );
+
+    // 12b. Failures of the database and the node never show a signature.
+    const fails = (table: string, on: string) =>
+        db.execute(
+            sql.raw(`create or replace function boom() returns trigger language plpgsql as
+                $$ begin raise exception 'boom' using detail = new::text; end $$;
+                create trigger boom before insert or update on ${table} for each row when (${on}) execute function boom()`),
+        );
+    const works = (table: string) =>
+        db.execute(sql.raw(`drop trigger boom on ${table}`));
+    const pe = await ask();
+    const sigE = await sign(pe.id);
+    const hidden = (v: unknown, sig: Hex) =>
+        !inspect(v, { depth: 9, maxStringLength: null }).includes(sig.slice(2));
+    await fails("payment_requests", "new.owner_sig is not null");
+    const r500 = await accept(pe.id, sigE);
+    await works("payment_requests");
+    ok(
+        r500.status === 500 &&
+            r500.body.message === "Internal error" &&
+            logged.length === 1 &&
+            logged[0].includes("boom") &&
+            hidden(logged, sigE),
+        "approve, database error: generic 500, logged without the signature",
+    );
+    const lines: unknown[] = [];
+    const keep = { error: (...a: unknown[]) => void lines.push(a) };
+    for (const kind of ["approved", "session key"]) {
+        const p = kind === "approved" ? pe : await ask({ amount: 1n });
+        if (kind === "approved") await accept(p.id, sigE);
+        await db
+            .update(s.jobs)
+            .set({ attempts: MAX_ATTEMPTS - 1 })
+            .where(sql`${s.jobs.payload}->>'paymentId' = ${p.id}`);
+        await fails("relayer_txs", "true");
+        await submitQueued(db, pub, o, keep);
+        await works("relayer_txs");
+        const r = await row(p.id);
+        const [j] = await jobsOf(p.id);
+        ok(
+            r.state === "failed" &&
+                r.reason === "submit failed: boom" &&
+                j.lastError === "boom" &&
+                inspect(lines).includes("boom") &&
+                !/params|0x[0-9a-f]{100}/.test(
+                    inspect(lines, { depth: 9, maxStringLength: null }),
+                ),
+            `last attempt, database error (${kind}): reason, job and log hold only the cause`,
+        );
+        lines.length = 0;
+    }
+    await byHand(pe.id, sigE);
+    ok(
+        (await state(pe.id)) === "confirmed",
+        "failed here but paid onchain by hand: confirmed",
+    );
+    // A node that refuses the broadcast, over HTTP: viem puts the request body in the message.
+    const refuse = createHttpServer((req, res) => {
+        let body = "";
+        req.on("data", (c) => (body += c));
+        req.on("end", async () => {
+            if (body.includes("eth_sendRawTransaction"))
+                return res.writeHead(500).end();
+            const r = await fetch(`http://127.0.0.1:${port}`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body,
+            });
+            res.setHeader("content-type", "application/json");
+            res.end(await r.text());
+        });
+    });
+    await new Promise<void>((r) => refuse.listen(0, "127.0.0.1", r));
+    const refusing = createPublicClient({
+        transport: http(
+            `http://127.0.0.1:${(refuse.address() as { port: number }).port}`,
+            { retryCount: 0 },
+        ),
+    }) as PublicClient;
+    const pb = await ask();
+    const sigB = await sign(pb.id);
+    await accept(pb.id, sigB);
+    await submitQueued(db, refusing, o, keep);
+    refuse.close();
+    const hb = (await txOf(pb.id)).hashes[0];
+    ok(
+        lines.length === 1 &&
+            inspect(lines).includes(hb) &&
+            hidden(lines, sigB),
+        "broadcast refused: logged with the tx hash, without the transaction",
+    );
+    await tendRelayers(db, pub, { ...o, stuckMs: 0 }, log);
+    await confirm();
+    ok((await state(pb.id)) === "confirmed", "broadcast refused: resent, paid");
+
+    // 12c. The settings script: at most 24 hours.
+    const settings = (...args: string[]) =>
+        spawnSync("npx", ["tsx", "scripts/approval-settings.ts", ...args], {
+            env: { ...process.env, DATABASE_URL: url },
+            encoding: "utf8",
+        });
+    const alpha = keccak256(toHex("alpha"));
+    const ttl = async () =>
+        (await db.select().from(s.agents).where(eq(s.agents.id, A.agentId)))[0]
+            .approvalTtlSeconds;
+    ok(
+        settings("ttl", alpha, "86400").status === 0 &&
+            (await ttl()) === 86_400,
+        "settings: 24 h accepted",
+    );
+    const over = settings("ttl", alpha, "86401");
+    ok(
+        over.status === 1 &&
+            over.stderr.includes("max 86400") &&
+            (await ttl()) === 86_400,
+        "settings: over 24 h refused",
+    );
+    ok(
+        settings("ceiling", A.address, usdc, "400").status === 0 &&
+            (await ask({ amount: 401n })).reason === "over_hard_ceiling",
+        "settings: hard ceiling rejects without asking the owner",
     );
 
     // 13. Contract owner (ERC-1271), with its signer revoked between approval and sending.

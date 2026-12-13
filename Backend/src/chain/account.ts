@@ -6,6 +6,7 @@ import {
     type Hex,
     type PublicClient,
 } from "viem";
+import { errText } from "../errors.js";
 
 export const ACCOUNT_ABI = parseAbi([
     "struct PaymentIntent { address account; address token; address recipient; uint256 amount; bytes32 requestId; uint256 deadline; }",
@@ -22,7 +23,7 @@ export const ACCOUNT_ABI = parseAbi([
     "error ETHTransferFailed()",
 ]);
 
-// Fixed, no estimate: a pay() that will revert is still mined, and the watcher fails it on our hash (D9).
+// Fixed, no estimate: a pay() that will revert is still mined, and the watcher records the revert on our hash.
 // shortcut: an ETH payment to a recipient contract with a heavy receive(), or an ERC-1271 owner with
 // a heavy signature check, can run out of gas; estimate then.
 export const PAY_GAS = 300_000n;
@@ -114,8 +115,6 @@ export async function simulateApproval(
                 (revert as ContractFunctionRevertedError).data?.errorName ??
                 "reverted"
             );
-        throw new Error(
-            `approval simulation failed: ${e instanceof BaseError ? e.name : "unknown error"}`,
-        );
+        throw new Error(`approval simulation failed: ${errText(e)}`);
     }
 }

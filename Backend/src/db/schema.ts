@@ -142,6 +142,9 @@ export const paymentRequests = pgTable(
         // Set with the move to queued: the payment goes through payWithApproval (D3). Anyone holding it can send
         // the payment until approvalDeadline (D19): never log it or show it to the agent.
         ownerSig: text("owner_sig"),
+        // Deadline (chain time, seconds) of the intent sent onchain, pay() or payWithApproval. Set with the move to
+        // submitted. Until a confirmed block is past it, the payment can still happen, even after a revert.
+        signedDeadline: bigint("signed_deadline", { mode: "bigint" }),
         createdAt: createdAt(),
         updatedAt: updatedAt(),
     },

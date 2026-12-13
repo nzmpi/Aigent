@@ -23,6 +23,7 @@ import {
     relayerTxs,
     type KeyKind,
 } from "../db/schema.js";
+import { errText } from "../errors.js";
 import { sweepExpired } from "./approvals.js";
 import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
@@ -104,12 +105,16 @@ async function signTx(signer: LocalAccount, chainId: number, t: TxFields) {
     return { raw, hash: keccak256(raw) };
 }
 
-// Errors (already known, nonce too low, underpriced) are only logged: tendRelayers repairs from chain state.
+// Failures (already known, nonce too low, underpriced) are only logged: tendRelayers repairs from chain state.
 async function broadcast(client: PublicClient, raws: Hex[], log: Log) {
     for (const raw of raws)
         await client
             .sendRawTransaction({ serializedTransaction: raw })
-            .catch((e) => log.error(`executor: broadcast failed: ${e}`));
+            .catch((e) =>
+                log.error(
+                    `executor: broadcast of ${keccak256(raw)} failed: ${errText(e)}`,
+                ),
+            );
 }
 
 // A relayer key in key_store gets a nonce row, starting at its pending nonce.
@@ -284,13 +289,18 @@ async function claimOne(
                 .where(eq(relayers.address, rel.address));
             await tx
                 .update(paymentRequests)
-                .set({ state: "submitted", updatedAt: sql`now()` })
+                .set({
+                    state: "submitted",
+                    signedDeadline: deadline,
+                    updatedAt: sql`now()`,
+                })
                 .where(eq(paymentRequests.id, paymentId));
             await done();
             return raw;
         });
     } catch (e) {
-        if (!job) throw e;
+        const why = errText(e);
+        if (!job) throw new Error(why);
         // The claim rolled back, nothing was sent: retry the job later with backoff. Out of retries:
         // the request goes queued -> failed with its reservation released (D9), in the same transaction.
         const id = job.id;
@@ -318,7 +328,11 @@ async function claimOne(
                         ref.requestId,
                         async (t, p) => {
                             if (p?.state === "queued")
-                                await failPayment(t, p, `submit failed: ${e}`);
+                                await failPayment(
+                                    t,
+                                    p,
+                                    `submit failed: ${why}`,
+                                );
                         },
                     );
             }
@@ -328,12 +342,12 @@ async function claimOne(
                     attempts,
                     status: last ? "failed" : "pending",
                     runAt: sql`now() + make_interval(secs => ${Math.min(2 ** attempts, 300)})`,
-                    lastError: String(e),
+                    lastError: why,
                     updatedAt: sql`now()`,
                 })
                 .where(eq(jobs.id, id));
         });
-        throw e;
+        throw new Error(why);
     }
 }
 
@@ -359,7 +373,7 @@ export async function submitQueued(
         try {
             c = await claimOne(db, client, o, block.timestamp, f);
         } catch (e) {
-            log.error(e);
+            log.error(errText(e));
             continue;
         }
         if (c === "empty" || c === "busy") break;
@@ -535,7 +549,7 @@ export function startExecutor(
         try {
             await executeOnce(db, client, o, log);
         } catch (e) {
-            log.error(e);
+            log.error(errText(e));
         } finally {
             running = false;
         }

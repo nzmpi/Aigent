@@ -3,10 +3,16 @@ import {
     localhostHostValidation,
     localhostOriginValidation,
 } from "@modelcontextprotocol/fastify";
-import { erc20Abi, type Address, type Hex, type PublicClient } from "viem";
+import {
+    erc20Abi,
+    getTypesForEIP712Domain,
+    serializeTypedData,
+    type Hex,
+    type PublicClient,
+} from "viem";
 import { z } from "zod/v4";
 import { simulateApproval, typedIntent } from "./chain/account.js";
-import { AppError } from "./errors.js";
+import { AppError, errText } from "./errors.js";
 import { ETH_ZERO, tokenInfo } from "./mcp.js";
 import {
     approvalIntent,
@@ -76,23 +82,11 @@ async function simulation({ client }: ApprovalDeps, a: Approval) {
 // Ready for eth_signTypedData_v4: JSON, uint256 as decimal strings, EIP712Domain listed.
 function typedData(deps: ApprovalDeps, a: Approval) {
     const t = typedIntent(deps.chainId, approvalIntent(a));
-    return {
-        ...t,
-        types: {
-            EIP712Domain: [
-                { name: "name", type: "string" },
-                { name: "version", type: "string" },
-                { name: "chainId", type: "uint256" },
-                { name: "verifyingContract", type: "address" },
-            ],
-            ...t.types,
-        },
-        message: {
-            ...t.message,
-            amount: t.message.amount.toString(),
-            deadline: t.message.deadline.toString(),
-        },
+    const types = {
+        EIP712Domain: getTypesForEIP712Domain({ domain: t.domain }),
+        ...t.types,
     };
+    return JSON.parse(serializeTypedData({ ...t, types } as never));
 }
 
 const ID = z.object({ id: z.uuid() });
@@ -108,7 +102,8 @@ function parse<T>(schema: z.ZodType<T>, v: unknown): T {
 
 /**
  * Dashboard API for pending approvals. No login (D11): approving needs the owner's signature, and the
- * Host/Origin checks keep other websites open in the browser from calling it (as for /mcp).
+ * Host/Origin checks keep other websites open in the browser from calling it (as for /mcp), and the
+ * Sec-Fetch-Site check refuses pages on other localhost ports too.
  * No CORS headers on purpose: the dashboard reaches it through its own origin (dev-server proxy).
  */
 export async function registerApprovals(
@@ -125,13 +120,20 @@ export async function registerApprovals(
             return reply
                 .code(status)
                 .send({ error: "bad_request", message: err.message });
-        req.log.error({ err }, "approval request failed");
+        req.log.error(`approval request failed: ${errText(err)}`);
         return reply
             .code(500)
             .send({ error: "internal", message: "Internal error" });
     });
     app.addHook("onRequest", localhostHostValidation());
     app.addHook("onRequest", localhostOriginValidation());
+    // The Origin check allows every localhost port. Browsers also say where a call comes from: only the dashboard's
+    // own origin (through its proxy) or a typed URL may call. No header = not a browser.
+    app.addHook("onRequest", async (req) => {
+        const site = req.headers["sec-fetch-site"];
+        if (site !== undefined && site !== "same-origin" && site !== "none")
+            throw new AppError("Cross-origin call refused", 403, "forbidden");
+    });
 
     app.get("/api/approvals", async () => ({
         approvals: (await listApprovals(deps.db)).map((a) => view(deps, a)),

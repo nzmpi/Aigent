@@ -38,7 +38,7 @@ Revoke a key by clearing it: `update agents set api_key_hash = null where agent_
 
 ## Approvals API
 
-For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approving needs the owner's signature. `Host` and `Origin` must be localhost; there are no CORS headers, so a page on another port goes through its dev-server proxy.
+For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approving needs the owner's signature. `Host` and `Origin` must be localhost, and browser calls from another port or site are refused (`Sec-Fetch-Site`), so the dashboard goes through its dev-server proxy.
 
 | Call | Result |
 |---|---|
@@ -53,7 +53,7 @@ Settings, changed only by someone with access to the database:
 
 ```sh
 cd Backend
-npm run approval-settings -- ttl <agentId> <seconds>                            # time to approve, default 900
+npm run approval-settings -- ttl <agentId> <seconds>                            # time to approve, default 900, max 86400 (24 h)
 npm run approval-settings -- ceiling <account> <token> <smallest units | none>  # above it: rejected, the owner is not asked
 ```
 

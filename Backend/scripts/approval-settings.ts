@@ -1,6 +1,6 @@
 // Off-chain approval settings. No HTTP endpoint: the API has no login (D11), so only someone with the
 // database URL can change them.
-// Usage: approval-settings.ts ttl <agentId bytes32> <seconds>
+// Usage: approval-settings.ts ttl <agentId bytes32> <seconds, max 86400>
 //        approval-settings.ts ceiling <account address> <token address> <smallest units | none>
 import { and, eq, inArray } from "drizzle-orm";
 import { db, pool } from "../src/db/index.js";
@@ -8,7 +8,8 @@ import { accountPolicies, accounts, agents } from "../src/db/schema.js";
 
 const [what, id = "", a = "", b = ""] = process.argv.slice(2);
 let changed: unknown[] | undefined;
-if (what === "ttl" && /^[1-9]\d{0,7}$/.test(a))
+// At most 24 h: the onchain deadline follows it, and a signature stays usable until then.
+if (what === "ttl" && /^[1-9]\d{0,4}$/.test(a) && Number(a) <= 86_400)
     changed = await db
         .update(agents)
         .set({ approvalTtlSeconds: Number(a) })
@@ -36,7 +37,7 @@ if (!changed?.length) {
     console.error(
         changed
             ? "nothing changed: unknown agent, account, or token without a policy"
-            : "usage: ttl <agentId> <seconds> | ceiling <account> <token> <smallest units | none>",
+            : "usage: ttl <agentId> <seconds, max 86400> | ceiling <account> <token> <smallest units | none>",
     );
     process.exit(1);
 }

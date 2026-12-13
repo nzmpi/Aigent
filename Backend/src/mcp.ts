@@ -15,7 +15,7 @@ import {
     ledgerEntries,
     paymentRequests,
 } from "./db/schema.js";
-import { AppError } from "./errors.js";
+import { AppError, errText } from "./errors.js";
 import { agentForKey } from "./services/agentKeys.js";
 import { OWNER_REJECTED } from "./services/approvals.js";
 import { intakePayment, type Database } from "./services/intake.js";
@@ -82,7 +82,7 @@ function guard<A>(log: FastifyBaseLogger, f: (a: A) => Promise<unknown>) {
         } catch (e) {
             if (e instanceof ToolError || e instanceof AppError)
                 return fail(e.message);
-            log.error({ err: e }, "mcp tool failed");
+            log.error(`mcp tool failed: ${errText(e)}`);
             return fail("Internal error. Try again later.");
         }
     };
@@ -278,6 +278,9 @@ function meaning(p: typeof paymentRequests.$inferSelect) {
         return "The owner refused it. Nothing was paid. Do not request it again.";
     if (p.state === "queued" && p.ownerSig)
         return "The owner approved it. It will be sent on chain.";
+    // Set only by a revert. The signature is public and unused, so anyone can still send it.
+    if (p.state === "submitted" && p.reason)
+        return `It reverted, but it can still be paid until ${p.signedDeadline === null ? "its deadline" : new Date(Number(p.signedDeadline) * 1000).toISOString()}. Do not request it again.`;
     return MEANING[p.state];
 }
 
@@ -319,7 +322,7 @@ export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
                     return reply
                         .code(status)
                         .send({ error: "bad_request", message: err.message });
-                req.log.error({ err }, "mcp request failed");
+                req.log.error(`mcp request failed: ${errText(err)}`);
                 return reply
                     .code(500)
                     .send({ error: "internal", message: "Internal error" });

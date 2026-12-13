@@ -420,15 +420,29 @@ try {
         "dropped payment not posted",
     );
 
-    // Revert: over the per-payment cap -> failed, reservation released.
+    // Revert: over the per-payment cap. p2 and p3 have no stored deadline at first: never taken as passed.
     const p3 = await payment(500n);
     ok(p3.receipt.status === "reverted", "over-cap pay() reverted");
     await mine(CONF);
     await tick();
+    const r3 = await state(p3.id);
+    ok(
+        r3.state === "submitted" &&
+            r3.reason === `reverted onchain: ${p3.receipt.transactionHash}` &&
+            r3.windowIndex === window &&
+            (await state(p2.id)).state === "submitted",
+        "revert, no deadline stored: submitted, reservation kept",
+    );
+    await db
+        .update(s.paymentRequests)
+        .set({ signedDeadline: 1n })
+        .where(eq(s.paymentRequests.id, p3.id));
+    await mine(1);
+    await tick();
     const f = await state(p3.id);
     ok(
         f.state === "failed" && f.windowIndex === null,
-        "revert -> failed, windowIndex cleared",
+        "past the signed deadline: failed, windowIndex cleared",
     );
     const [res] = await db
         .select()
@@ -460,6 +474,30 @@ try {
     await mine(CONF);
     await tick();
     ok((await state(p4.id)).state === "confirmed", "p4 confirmed");
+
+    // A Paid with our requestId that pays something else: booked, but the request is not confirmed.
+    for (const [name, differs] of [
+        ["amount", { amount: "21" }],
+        ["recipient", { recipient: owner.toLowerCase() }],
+        ["token", { token: ETH }],
+    ] as const) {
+        const x = await payment(20n);
+        await db
+            .update(s.paymentRequests)
+            .set(differs)
+            .where(eq(s.paymentRequests.id, x.id));
+        const bal = await accountBalance(db, A, usdc.toLowerCase());
+        await tick();
+        const tail = (await state(x.id)).state;
+        await mine(CONF);
+        await tick();
+        ok(
+            tail === "submitted" &&
+                (await state(x.id)).state === "submitted" &&
+                (await accountBalance(db, A, usdc.toLowerCase())) === bal - 20n,
+            `Paid with another ${name}: not included or confirmed, ledger posted`,
+        );
+    }
 
     // A pay() to an agent hot wallet posts as a top-up (D22).
     const hotWallet = await createKey(db, "hot_wallet", "x".repeat(32));
@@ -543,7 +581,7 @@ try {
     });
     ok(
         (await accountBalance(db, A, usdc.toLowerCase())) === chainUsdc &&
-            chainUsdc === 4850n,
+            chainUsdc === 4790n,
         "USDC ledger = balanceOf after withdrawal",
     );
     ok(
@@ -669,7 +707,7 @@ try {
     await tick();
     ok((await ledgerRows()) === before, "replay posts nothing");
     ok(
-        (await accountBalance(db, A, usdc.toLowerCase())) === 4850n &&
+        (await accountBalance(db, A, usdc.toLowerCase())) === 4790n &&
             (await accountBalance(db, acc2.id, usdc.toLowerCase())) === 350n,
         "balance unchanged by replay",
     );

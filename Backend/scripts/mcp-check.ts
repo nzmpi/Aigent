@@ -355,6 +355,23 @@ try {
             !w4.text.includes("5ec4e7"),
         "approved: told so, without the owner's signature",
     );
+    // Reverted, signature still usable: the same words for approved and session-key payments.
+    for (const ownerSig of ["0x5ec4e7", null]) {
+        await db
+            .update(s.paymentRequests)
+            .set({
+                state: "submitted",
+                reason: "reverted onchain: 0x1",
+                signedDeadline: 1_800_000_000n,
+                ownerSig,
+            })
+            .where(eq(s.paymentRequests.id, aq));
+        ok(
+            (await told(aq)).meaning ===
+                "It reverted, but it can still be paid until 2027-01-15T08:00:00.000Z. Do not request it again.",
+            `reverted (${ownerSig ? "approved" : "session key"}): told it can still be paid`,
+        );
+    }
 
     // Bad input is rejected at the boundary; nothing is created.
     const before = (await db.select().from(s.paymentRequests)).length;

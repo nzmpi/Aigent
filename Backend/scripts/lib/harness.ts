@@ -37,6 +37,7 @@ export async function freshDb() {
     await migrate(db, { migrationsFolder: "drizzle" });
     return {
         db,
+        url: u.toString(),
         async drop() {
             await pool.end();
             await admin.query(`DROP DATABASE ${name}`);
