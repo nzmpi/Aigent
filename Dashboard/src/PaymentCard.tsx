@@ -150,7 +150,8 @@ export function PaymentCard({
     const reason = reasonChip(d, p.intent);
     const waiting = busy && (
         <p className="basis-full text-xs text-warn">
-            Finish the open request first.
+            Finish the open request first. No window? Open your wallet, or
+            reload this page.
         </p>
     );
 
@@ -190,7 +191,7 @@ export function PaymentCard({
                     bad_signature: "Signature rejected. Nothing sent.",
                     simulation_failed: "Would fail onchain. Nothing sent.",
                     expired: "Too late: expired",
-                    not_pending: "Already decided elsewhere",
+                    not_pending: "Already decided",
                 }[code] ?? "No confirmation from the backend",
         });
         void settled();
@@ -280,14 +281,22 @@ export function PaymentCard({
             );
         if (action.step && action.step !== "confirm")
             return (
-                <p className="flex min-h-13 items-center gap-2.5 font-semibold">
-                    <Spinner />
-                    {action.step === "signing"
-                        ? "Waiting for wallet…"
-                        : action.step === "sending"
-                          ? "Sending approval…"
-                          : "Rejecting…"}
-                </p>
+                <>
+                    <p className="flex min-h-13 items-center gap-2.5 font-semibold">
+                        <Spinner />
+                        {action.step === "signing"
+                            ? "Waiting for wallet…"
+                            : action.step === "sending"
+                              ? "Sending approval…"
+                              : "Rejecting…"}
+                    </p>
+                    {action.step === "signing" && (
+                        <p className="text-xs text-muted">
+                            No window? Open your wallet, or reload this page. A
+                            reload does not approve this payment.
+                        </p>
+                    )}
+                </>
             );
         if (action.error && !expired)
             return (

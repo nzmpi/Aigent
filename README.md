@@ -72,7 +72,7 @@ It cannot check the agent's name, that a token calling itself USDC is the real o
 1. Set up and start the [demo](#demo-agent) (`demo-setup`, then `demo-server`) and the Dashboard (`npm run dev`).
 2. In the wallet, add a network: RPC `http://127.0.0.1:8545`, chain id `31337`, currency ETH.
 3. Import anvil's account 1 (`0x7099...79C8`), the demo owner. `docker compose logs anvil` prints its private key.
-4. Ask for a payment over the cap: `npm run demo-agent -- "Pay 150 USDC to 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC for dataset storage."`
+4. Ask for a payment over the cap: `npm run demo-agent -- "Pay 150 USDC to 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC for dataset storage."`. You have 15 minutes to approve it. If it expires, ask again.
 5. Open the page, connect, compare the recipient and the amount with what the wallet shows, and sign. The card goes from "Approved" to "Confirmed".
 
 After a fresh anvil, reset the test account's activity in the wallet, or its transactions use an old nonce.

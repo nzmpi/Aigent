@@ -94,7 +94,7 @@ export function Allowlist({
             </button>
             <span role="status" className="text-muted">
                 {tx?.step === "wallet" ? (
-                    "Waiting for wallet…"
+                    "Waiting for wallet… No window? Open your wallet, or reload this page. After a reload, a change you confirm in the wallet can still go through."
                 ) : tx?.step === "pending" ? (
                     <>
                         Pending{" "}

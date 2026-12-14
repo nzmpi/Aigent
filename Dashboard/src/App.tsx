@@ -232,6 +232,9 @@ export default function App() {
         document.getElementById("amount")?.focus();
     });
     function pick(id: string) {
+        // The owner has seen a finished allowlist result: the next payment does not repeat it.
+        if (entry && /saved|failed/.test(txs[entry]?.step ?? ""))
+            setTxs(({ [entry]: _, ...rest }) => rest);
         setPicked(id);
         jump.current = matchMedia("(max-width: 899px)").matches;
     }

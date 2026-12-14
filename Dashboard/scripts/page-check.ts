@@ -79,10 +79,10 @@ try {
         d: Detail,
         x: {
             c?: typeof chain;
-            step?: "confirm";
+            step?: "confirm" | "signing" | "sending" | "rejecting";
             busy?: boolean;
             down?: boolean;
-            tx?: { step: "pending"; hash: `0x${string}` };
+            tx?: { step: "pending" | "wallet"; hash?: `0x${string}` };
         } = {},
     ) {
         const qc = new QueryClient();
@@ -198,6 +198,35 @@ try {
         !off(show(detail(), { step: "confirm" }).html, ">Reject<"),
         "else the final Reject works",
     );
+    // A wallet that never answers: what a reload means depends on the request.
+    const HINT = "No window? Open your wallet, or reload this page.";
+    const SAFE = "A reload does not approve this payment.";
+    const signing = show(detail(), { busy: true, step: "signing" }).html;
+    ok(
+        signing.includes(`${HINT} ${SAFE}`),
+        "signing: reloading helps and approves nothing",
+    );
+    for (const step of ["sending", "rejecting"] as const) {
+        const { html } = show(detail(), { busy: true, step });
+        ok(
+            !html.includes(HINT) && !html.includes(SAFE),
+            `${step}: no hint, the backend may have acted`,
+        );
+    }
+    for (const { html } of [held, asks])
+        ok(
+            html.includes(`Finish the open request first. ${HINT}`) &&
+                !html.includes(SAFE),
+            "another request open: the hint, with no promise",
+        );
+    const changing = show(detail(), { tx: { step: "wallet" } }).html;
+    ok(
+        changing.includes(
+            `${HINT} After a reload, a change you confirm in the wallet can still go through.`,
+        ) && !changing.includes(SAFE),
+        "allowlist change in the wallet: it can outlive a reload",
+    );
+
     const lost = show(detail(), {
         down: true,
         tx: { step: "pending", hash: `0x${"ab".repeat(32)}` },
