@@ -21,7 +21,7 @@ npm run db:migrate
 npm run build && npm test                # needs Postgres; tests use throwaway DBs
 npm run dev                             # http://127.0.0.1:3000/health
 
-cd ../Dashboard && cp .env.example .env && npm ci
+cd ../Dashboard && npm ci               # .env only if the backend is not on :3000 (API_URL)
 npm run dev                             # http://127.0.0.1:5173
 
 cd ../Foundry && forge build && forge test
@@ -43,7 +43,7 @@ For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approv
 | Call | Result |
 |---|---|
 | `GET /` | `approvals[]` waiting for the owner, next to expire first |
-| `GET /:id` | one request, plus `simulation` (current balance before and after, or the revert) and `typed_data` for `eth_signTypedData_v4` |
+| `GET /:id` | one request, plus `simulation` (current balance before and after, or the revert), `equal_payments` (same account, token, recipient and amount: still open, or changed in the last 24 h; at most 4; `payable_until` is set when it reverted but its signature still pays) and `typed_data` for `eth_signTypedData_v4` |
 | `POST /:id/approve` `{"signature":"0x.."}` | `queued`; errors: `bad_signature` 400, `expired`, `not_pending`, `simulation_failed` 409 |
 | `POST /:id/reject` | `rejected` |
 
@@ -56,6 +56,26 @@ cd Backend
 npm run approval-settings -- ttl <agentId> <seconds>                            # time to approve, default 900, max 86400 (24 h)
 npm run approval-settings -- ceiling <account> <token> <smallest units | none>  # above it: rejected, the owner is not asked
 ```
+
+## Approval page
+
+`http://127.0.0.1:5173`. The owner connects a browser wallet, checks a waiting payment and signs it, or rejects it. The wallet's account must be the owner of the agent's account.
+
+Before it asks for a signature, the page decodes the typed data and refuses it unless it is exactly an `AgentAccount` payment on the expected chain (`CHAIN` in `Dashboard/src/chain.ts`) and equals what is on the screen. Through the wallet it also reads the chain id, the account's `owner()`, the token's symbol and decimals, and the allowlist entry.
+
+It cannot check that a token calling itself USDC is the real one, who a recipient is, that the backend hides no payment or warning, or a wallet whose own node lies. The balance, the simulation and the duplicate warning come from the backend.
+
+### Try it with a real wallet
+
+**Use only a test account in a separate browser profile. The key below is public: anything sent to it on a real network is stolen.**
+
+1. Set up and start the [demo](#demo-agent) (`demo-setup`, then `demo-server`) and the Dashboard (`npm run dev`).
+2. In the wallet, add a network: RPC `http://127.0.0.1:8545`, chain id `31337`, currency ETH.
+3. Import anvil's account 1 (`0x7099...79C8`), the demo owner. `docker compose logs anvil` prints its private key.
+4. Ask for a payment over the cap: `npm run demo-agent -- "Pay 150 USDC to 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC for dataset storage."`
+5. Open the page, connect, compare the recipient and the amount with what the wallet shows, and sign. The card goes from "Approved" to "Confirmed".
+
+After a fresh anvil, reset the test account's activity in the wallet, or its transactions use an old nonce.
 
 ## Deploy to local anvil
 

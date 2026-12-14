@@ -1,0 +1,92 @@
+import { useQuery } from "@tanstack/react-query";
+
+export interface Row {
+    id: string;
+    state:
+        | "awaiting_approval"
+        | "queued"
+        | "submitted"
+        | "included"
+        | "confirmed"
+        | "rejected"
+        | "expired"
+        | "failed"
+        | "received";
+    reason: string | null;
+    agent: string;
+    account: string;
+    owner: string;
+    token: string;
+    symbol?: string;
+    decimals?: number;
+    amount: string;
+    recipient: string;
+    new_recipient: boolean;
+    max_per_payment: string | null;
+    untrusted_purpose: string;
+    request_id: string;
+    created_at: string;
+    expires_at: string;
+}
+export interface Detail extends Row {
+    simulation: {
+        ok: boolean;
+        error: string | null;
+        balance_before: string;
+        balance_after: string | null;
+    } | null;
+    equal_payments: {
+        state: Row["state"];
+        updated_at: string;
+        payable_until: string | null;
+    }[];
+    typed_data: unknown;
+}
+
+/** `code` is the API's error code, or "offline" when no backend answered (the proxy's own error has none). */
+export class ApiError extends Error {
+    constructor(
+        public readonly code: string,
+        message = code,
+    ) {
+        super(message);
+    }
+}
+
+async function call<T>(path: string, body?: object): Promise<T> {
+    let r: Response;
+    let json: { error?: string; message?: string };
+    try {
+        r = await fetch("/api/approvals" + path, {
+            method: body ? "POST" : "GET",
+            headers: body && { "content-type": "application/json" },
+            body: body && JSON.stringify(body),
+            signal: AbortSignal.timeout(20_000),
+        });
+        json = await r.json();
+    } catch {
+        throw new ApiError("offline");
+    }
+    if (!r.ok) throw new ApiError(json.error ?? "internal", json.message);
+    return json as T;
+}
+
+export const approve = (id: string, signature: string) =>
+    call(`/${id}/approve`, { signature });
+export const reject = (id: string) => call(`/${id}/reject`, {});
+
+const POLL_MS = 2_000;
+export const useApprovals = () =>
+    useQuery({
+        queryKey: ["approvals"],
+        queryFn: () => call<{ approvals: Row[] }>(""),
+        select: (r) => r.approvals,
+        refetchInterval: POLL_MS,
+    });
+export const useApproval = (id?: string) =>
+    useQuery({
+        queryKey: ["approval", id],
+        queryFn: () => call<Detail>("/" + id),
+        enabled: !!id,
+        refetchInterval: POLL_MS,
+    });
