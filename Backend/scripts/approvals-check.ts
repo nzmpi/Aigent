@@ -942,7 +942,7 @@ try {
         );
         ok(
             noRow(l.line) &&
-                l.msg.startsWith("boom\n") &&
+                l.msg.startsWith("executor: submit failed: boom\n") &&
                 l.msg.includes('query: insert into "relayer_txs"') &&
                 FRAME.test(l.msg),
             `last attempt, database error (${kind}): the log has query and frames, no signature`,
@@ -1024,6 +1024,66 @@ try {
             ln.msg.includes("insufficient funds") &&
             FRAME.test(ln.msg),
         "last attempt, node error: the log has them, without the signature",
+    );
+
+    // 12d. Equal payments: still open at any age, decided within 24 hours, reverted but payable first.
+    const equal = async (id: string) =>
+        (await get("/" + id)).equal_payments as {
+            state: string;
+            updated_at: string;
+            payable_until: string | null;
+        }[];
+    const same = { amount: 777n, to: stranger };
+    const e1 = await ask(same);
+    ok(!(await equal(e1.id)).length, "equal payments: none, not itself");
+    const set = (
+        id: string,
+        v: Partial<typeof s.paymentRequests.$inferInsert>,
+    ) =>
+        db.update(s.paymentRequests).set(v).where(eq(s.paymentRequests.id, id));
+    const ago = (h: number) => new Date(Date.now() - h * 3_600_000);
+    await ask({ ...same, amount: 778n });
+    await ask({ ...same, to: recipient });
+    await ask({ ...same, token: zeroAddress });
+    ok(
+        !(await equal(e1.id)).length,
+        "equal payments: another amount, recipient or token does not count",
+    );
+    const e2 = await ask(same);
+    await set(e2.id, { updatedAt: ago(48) });
+    ok(
+        (await equal(e1.id))[0].state === "awaiting_approval",
+        "equal payments: an open one counts at any age",
+    );
+    for (const state of [
+        "confirmed",
+        "rejected",
+        "expired",
+        "failed",
+    ] as const) {
+        await set(e2.id, { state, updatedAt: ago(25) });
+        const old = (await equal(e1.id)).length;
+        await set(e2.id, { updatedAt: ago(23) });
+        const now = await equal(e1.id);
+        ok(
+            old === 0 && now.length === 1 && now[0].state === state,
+            `equal payments: ${state} counts for 24 hours`,
+        );
+    }
+    await set(e2.id, {
+        state: "submitted",
+        reason: "reverted onchain: 0x1",
+        signedDeadline: 1234n,
+        updatedAt: ago(48),
+    });
+    for (let i = 0; i < 5; i++) await ask(same);
+    const many = await equal(e1.id);
+    ok(
+        many.length === 4 &&
+            many[0].state === "submitted" &&
+            many[0].payable_until === "1234" &&
+            many[1].payable_until === null,
+        "equal payments: at most 4, a reverted one that can still be paid first",
     );
 
     // 12c. The settings script: at most 24 hours.

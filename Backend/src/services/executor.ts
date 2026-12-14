@@ -373,7 +373,7 @@ export async function submitQueued(
         try {
             c = await claimOne(db, client, o, block.timestamp, f);
         } catch (e) {
-            log.error(errLog(e));
+            log.error(`executor: submit failed: ${errLog(e)}`);
             continue;
         }
         if (c === "empty" || c === "busy") break;
@@ -549,7 +549,7 @@ export function startExecutor(
         try {
             await executeOnce(db, client, o, log);
         } catch (e) {
-            log.error(errLog(e));
+            log.error(`executor: pass failed: ${errLog(e)}`);
         } finally {
             running = false;
         }

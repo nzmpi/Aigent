@@ -17,6 +17,7 @@ import { ETH_ZERO, tokenInfo } from "./mcp.js";
 import {
     approvalIntent,
     approve,
+    equalPayments,
     getApproval,
     listApprovals,
     reject,
@@ -146,6 +147,7 @@ export async function registerApprovals(
                 a.p.state === "awaiting_approval"
                     ? await simulation(deps, a)
                     : null,
+            equal_payments: await equalPayments(deps.db, a.p),
             typed_data: typedData(deps, a),
         };
     });
