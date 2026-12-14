@@ -61,9 +61,9 @@ npm run approval-settings -- ceiling <account> <token> <smallest units | none>  
 
 `http://127.0.0.1:5173`. The owner connects a browser wallet, checks a waiting payment and signs it, or rejects it. The wallet's account must be the owner of the agent's account.
 
-Before it asks for a signature, the page decodes the typed data and refuses it unless it is exactly an `AgentAccount` payment on the expected chain (`CHAIN` in `Dashboard/src/chain.ts`) and equals what is on the screen. Through the wallet it also reads the chain id, the account's `owner()`, the token's symbol and decimals, and the allowlist entry.
+Before it asks for a signature, the page decodes the typed data and refuses it unless it is exactly an `AgentAccount` payment on the expected chain (`CHAIN` in `Dashboard/src/chain.ts`) and equals what is on the screen and has not changed since the page first showed it. A reload forgets what was shown: a changed payment then looks like a new one, and what is on the screen is still exactly what gets signed, so compare it each time. Through the wallet it also reads the chain id, the account's `owner()`, the token's symbol and decimals, and the allowlist entry.
 
-It cannot check that a token calling itself USDC is the real one, who a recipient is, that the backend hides no payment or warning, or a wallet whose own node lies. The balance, the simulation and the duplicate warning come from the backend.
+It cannot check the agent's name, that a token calling itself USDC is the real one, who a recipient is, that the backend hides no payment or warning, or a wallet whose own node lies. The balance, the simulation and the duplicate warning come from the backend.
 
 ### Try it with a real wallet
 

@@ -1,18 +1,13 @@
 import { useQueryClient } from "@tanstack/react-query";
-import {
-    useEffect,
-    useRef,
-    type ReactNode,
-    type MutableRefObject,
-} from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { getAddress } from "viem";
 import { approve, ApiError, reject, type Detail, type Row } from "./api.ts";
-import { Allowlist } from "./Allowlist.tsx";
-import { CHAIN, chainIdOf, readChain, signIntent } from "./chain.ts";
-import { deadlineOk, plain } from "./intent.ts";
+import { Allowlist, type Tx } from "./Allowlist.tsx";
+import { signPayment } from "./chain.ts";
+import { at, plain } from "./intent.ts";
+import { progress, reasonChip } from "./judge.ts";
 import {
     ago,
-    at,
     Banner,
     Chip,
     clock,
@@ -20,7 +15,6 @@ import {
     timeColor,
     useSecondsLeft,
     Warning,
-    type Tone,
 } from "./ui.tsx";
 import type { Payment } from "./usePayment.ts";
 import type { Wallet } from "./wallet.ts";
@@ -42,54 +36,6 @@ const WHY: Record<string, string> = {
     over_payment_cap: "Over the per-payment cap",
     over_window_cap: "Over the 24-hour limit",
 };
-function reasonChip(d: Detail) {
-    if (d.reason === "recipient_not_allowlisted") return "New recipient";
-    if (d.reason === "over_window_cap") return "Over daily limit";
-    const cap = BigInt(d.max_per_payment ?? 0);
-    if (d.reason !== "over_payment_cap" || !cap) return "Needs approval";
-    const tenths = (BigInt(d.amount) * 10n) / cap;
-    return tenths < 11n
-        ? "Over per-tx cap"
-        : `${tenths / 10n}${tenths % 10n && tenths < 100n ? "." + (tenths % 10n) : ""}× per-tx cap`;
-}
-
-/** The state after the decision, in words. Only what the backend reports. */
-export function progress(
-    d: Detail,
-    mine: boolean | undefined,
-): { tone: Tone; text: string } | null {
-    const by = mine ? "Approved" : "Already approved";
-    const until = (d.typed_data as { message?: { deadline?: string } } | null)
-        ?.message?.deadline;
-    switch (d.state) {
-        case "queued":
-            return { tone: "ok", text: `${by} · queued` };
-        case "submitted":
-            return d.reason
-                ? {
-                      tone: "warn",
-                      text: `Reverted, but can still be paid until ${at(Number(until) * 1000)}`,
-                  }
-                : { tone: "info", text: `${by} · submitted` };
-        case "included":
-            return { tone: "info", text: `${by} · in a block` };
-        case "confirmed":
-            return { tone: "ok", text: "Confirmed" };
-        case "failed":
-            return {
-                tone: "danger",
-                text: `Failed: ${plain(d.reason ?? "").slice(0, 200)}`,
-            };
-        case "rejected":
-            return {
-                tone: "neutral",
-                text: mine ? "Rejected" : "Already rejected",
-            };
-        default:
-            return null;
-    }
-}
-
 function Countdown({ d }: { d: Detail }) {
     const left = useSecondsLeft(d.expires_at);
     const total = (Date.parse(d.expires_at) - Date.parse(d.created_at)) / 1000;
@@ -121,7 +67,9 @@ function Countdown({ d }: { d: Detail }) {
                     />
                 )}
             </svg>
-            <span className="absolute inset-0 grid place-items-center text-[15px] font-bold tabular-nums">
+            <span
+                className={`absolute inset-0 grid place-items-center font-bold tabular-nums ${left < 3600 ? "text-[15px]" : "text-xs"}`}
+            >
                 {clock(left)}
             </span>
         </div>
@@ -175,8 +123,10 @@ export function PaymentCard({
     wallet,
     action,
     setAction,
-    lock,
     busy,
+    once,
+    tx,
+    setTx,
     connect,
 }: {
     d: Detail;
@@ -184,9 +134,11 @@ export function PaymentCard({
     wallet?: Wallet;
     action: Action;
     setAction: (a: Action) => void;
-    lock: MutableRefObject<boolean>; // one wallet or backend call at a time, on the whole page
-    busy: boolean; // the lock is held by some payment
-    connect?: () => void; // absent = no wallet installed
+    busy: boolean; // a wallet or backend call runs somewhere on the page
+    once: (f: () => Promise<void>) => void; // runs it unless one does
+    tx?: Tx; // the allowlist change of this account, token and recipient
+    setTx: (t: Tx) => void;
+    connect?: () => void; // absent: no wallet, or the owner must pick one in the header
 }) {
     const qc = useQueryClient();
     const left = useSecondsLeft(d.expires_at);
@@ -194,6 +146,13 @@ export function PaymentCard({
     const expired = d.state === "expired" || (pending && left === 0);
     const done = progress(d, action.mine);
     const amount = `${p.amount(d.amount)} ${p.symbol}`;
+
+    const reason = reasonChip(d, p.intent);
+    const waiting = busy && (
+        <p className="basis-full text-xs text-warn">
+            Finish the open request first.
+        </p>
+    );
 
     // A step replaces the focused button: keep the keyboard in the action area.
     const area = useRef<HTMLDivElement>(null);
@@ -210,7 +169,7 @@ export function PaymentCard({
         to?.focus({ preventScroll: true });
     }, [view]);
 
-    // The backend confirmed `state`: show it now, then follow the polling.
+    // Reads the state again. With `state`, which the backend just confirmed, the card shows that one meanwhile.
     async function settled(state?: Row["state"]) {
         if (state) {
             await qc.cancelQueries({ queryKey: ["approval", d.id] });
@@ -220,32 +179,19 @@ export function PaymentCard({
             );
         }
         void qc.invalidateQueries({ queryKey: ["approvals"] });
-        const fresh = qc.invalidateQueries({ queryKey: ["approval", d.id] });
-        if (!state) await fresh;
+        void qc.invalidateQueries({ queryKey: ["approval", d.id] });
     }
-    const once = async (f: () => Promise<void>) => {
-        if (lock.current) return;
-        lock.current = true;
-        try {
-            await f();
-        } finally {
-            lock.current = false;
-        }
-    };
-    const failed = async (e: unknown) => {
-        const code = e instanceof ApiError ? e.code : "internal";
-        if (code === "expired" || code === "not_pending") {
-            await settled();
-            return setAction({});
-        }
+    const failed = (e: unknown) => {
         // Lost and 5xx answers do not say whether the backend acted: the refreshed state does.
+        const code = e instanceof ApiError ? e.code : "internal";
         setAction({
             error:
-                code === "bad_signature"
-                    ? "Signature rejected. Nothing sent."
-                    : code === "simulation_failed"
-                      ? "Would fail onchain. Nothing sent."
-                      : "No confirmation from the backend",
+                {
+                    bad_signature: "Signature rejected. Nothing sent.",
+                    simulation_failed: "Would fail onchain. Nothing sent.",
+                    expired: "Too late: expired",
+                    not_pending: "Already decided elsewhere",
+                }[code] ?? "No confirmation from the backend",
         });
         void settled();
     };
@@ -255,27 +201,13 @@ export function PaymentCard({
             const { intent, chain } = p;
             if (!wallet || !intent || !chain) return;
             setAction({ step: "signing" });
-            let signature: string;
+            let signature: string | null;
             try {
-                // Again, right before signing: the wallet may have moved since the last read.
-                const [now, chainId] = await Promise.all([
-                    readChain(wallet.provider, intent),
-                    chainIdOf(wallet.provider),
-                ]);
-                if (
-                    chainId !== CHAIN.id ||
-                    now.owner !== wallet.address.toLowerCase() ||
-                    now.symbol !== chain.symbol ||
-                    now.decimals !== chain.decimals ||
-                    !deadlineOk(intent, now.time)
-                )
-                    return setAction({
-                        error: "Request doesn't match. Nothing sent.",
-                    });
-                signature = await signIntent(
+                signature = await signPayment(
                     wallet.provider,
                     wallet.address,
                     intent,
+                    chain,
                 );
             } catch (e) {
                 return setAction({
@@ -284,24 +216,30 @@ export function PaymentCard({
                         : "Wallet error. Nothing sent.",
                 });
             }
+            if (!signature)
+                return setAction({
+                    error: "Request doesn't match. Nothing sent.",
+                });
             setAction({ step: "sending" });
+            let state: Row["state"];
             try {
-                await approve(d.id, signature);
+                state = (await approve(d.id, signature)).state;
             } catch (e) {
                 return failed(e);
             }
-            await settled("queued");
+            await settled(state);
             setAction({ mine: true });
         });
     const doReject = () =>
         once(async () => {
             setAction({ step: "rejecting" });
+            let state: Row["state"];
             try {
-                await reject(d.id);
+                state = (await reject(d.id)).state;
             } catch (e) {
                 return failed(e);
             }
-            await settled("rejected");
+            await settled(state);
             setAction({ mine: true });
         });
 
@@ -332,10 +270,12 @@ export function PaymentCard({
                     {/* The second click of a double click on the first Reject lands here: not a confirmation. */}
                     <button
                         className="btn btn-solid-danger"
+                        disabled={busy}
                         onClick={(e) => e.detail < 2 && doReject()}
                     >
                         Reject
                     </button>
+                    {waiting}
                 </div>
             );
         if (action.step && action.step !== "confirm")
@@ -368,7 +308,6 @@ export function PaymentCard({
                     {action.error}
                 </Banner>
             );
-        const ready = !p.problem && p.intent && p.isOwner;
         return (
             <div className="flex flex-wrap items-center gap-2.5">
                 <button
@@ -376,7 +315,7 @@ export function PaymentCard({
                     disabled={
                         expired ||
                         busy ||
-                        (wallet ? !ready : !connect || !!p.problem)
+                        (wallet ? !p.canSign : !connect || !!p.problem)
                     }
                     onClick={wallet ? sign : connect}
                 >
@@ -393,6 +332,7 @@ export function PaymentCard({
                 >
                     Reject
                 </button>
+                {!expired && waiting}
                 {p.intent && !expired && (
                     <p className="basis-full text-xs wrap-anywhere text-muted">
                         Your wallet must show this recipient and the amount{" "}
@@ -426,12 +366,19 @@ export function PaymentCard({
                             {p.symbol}
                         </span>
                     </h2>
-                    {pending && <Chip tone="warn">{reasonChip(d)}</Chip>}
+                    {pending && reason && <Chip tone="warn">{reason}</Chip>}
                 </div>
                 {pending && <Countdown d={d} />}
             </div>
 
             <dl className="mt-6 grid grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-5 gap-y-3.5">
+                <Term name="From">
+                    <Mono>
+                        {p.intent
+                            ? getAddress(p.intent.account)
+                            : plain(d.account)}
+                    </Mono>
+                </Term>
                 <Term name="To">
                     <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono break-all">
@@ -445,13 +392,15 @@ export function PaymentCard({
                             </Chip>
                         )}
                     </div>
-                    {wallet && p.intent && p.chain && p.isOwner && (
+                    {wallet && p.intent && p.allowlist && (
                         <Allowlist
-                            key={d.id}
                             intent={p.intent}
-                            allowed={p.chain.allowed}
+                            allowed={p.allowlist.allowed}
                             wallet={wallet}
-                            lock={lock}
+                            busy={busy || !p.chain}
+                            once={once}
+                            tx={tx}
+                            setTx={setTx}
                         />
                     )}
                 </Term>
@@ -541,9 +490,6 @@ export function PaymentCard({
                     )}
                     {p.intent && (
                         <>
-                            <Term name="Account">
-                                <Mono>{getAddress(p.intent.account)}</Mono>
-                            </Term>
                             <Term name="Token">
                                 <Mono>{getAddress(p.intent.token)}</Mono>
                             </Term>

@@ -16,7 +16,7 @@ import {
     writeContract,
 } from "viem/actions";
 import { anvil } from "viem/chains";
-import { typedData, type Intent } from "./intent.ts";
+import { deadlineOk, typedData, type Intent } from "./intent.ts";
 
 /** The only chain the page signs for. Fixed here: the backend must not choose it. */
 export const CHAIN = anvil;
@@ -29,7 +29,12 @@ const ACCOUNT_ABI = parseAbi([
 ]);
 
 const connect = (p: EIP1193Provider) =>
-    createClient({ chain: CHAIN, transport: custom(p, { retryCount: 0 }) });
+    createClient({
+        chain: CHAIN,
+        // Else a contract's answer can make this page call any web address (EIP-3668).
+        ccipRead: false,
+        transport: custom(p, { retryCount: 0 }),
+    });
 
 export const chainIdOf = async (p: EIP1193Provider) =>
     Number(await p.request({ method: "eth_chainId" }));
@@ -68,11 +73,30 @@ export async function readChain(p: EIP1193Provider, i: Intent) {
 }
 export type Chain = Awaited<ReturnType<typeof readChain>>;
 
-export const signIntent = (p: EIP1193Provider, from: Address, i: Intent) =>
-    p.request({
+/**
+ * Asks the wallet to sign exactly `i`. First everything the owner saw is read again, as the wallet may have moved
+ * since: null when its chain, the account's owner, the token or the deadline is not as shown. Nothing is signed then.
+ */
+export async function signPayment(
+    p: EIP1193Provider,
+    from: Address,
+    i: Intent,
+    shown: Chain,
+): Promise<Hex | null> {
+    const [now, chainId] = await Promise.all([readChain(p, i), chainIdOf(p)]);
+    if (
+        chainId !== CHAIN.id ||
+        now.owner !== from.toLowerCase() ||
+        now.symbol !== shown.symbol ||
+        now.decimals !== shown.decimals ||
+        !deadlineOk(i, now.time)
+    )
+        return null;
+    return p.request({
         method: "eth_signTypedData_v4",
         params: [from, JSON.stringify(typedData(CHAIN.id, i))],
-    }) as Promise<Hex>;
+    });
+}
 
 export const setRecipient = (
     p: EIP1193Provider,

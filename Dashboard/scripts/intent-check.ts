@@ -7,51 +7,12 @@ import {
     formatAmount,
     matches,
     plain,
-    sameIntent,
+    checkIntent,
+    type Intent,
     typedData,
 } from "../src/intent.ts";
+import { A, api, ok, R, T } from "./fixture.ts";
 
-const ok = (c: unknown, m: string) => {
-    if (!c) throw new Error("FAIL " + m);
-    console.log("ok  " + m);
-};
-const A = "0x" + "a1".repeat(20);
-const T = "0x" + "b2".repeat(20);
-const R = "0x" + "c3".repeat(20);
-// As GET /api/approvals/:id returns it.
-const api = () => ({
-    types: {
-        EIP712Domain: [
-            { name: "name", type: "string" },
-            { name: "version", type: "string" },
-            { name: "chainId", type: "uint256" },
-            { name: "verifyingContract", type: "address" },
-        ],
-        PaymentIntent: [
-            { name: "account", type: "address" },
-            { name: "token", type: "address" },
-            { name: "recipient", type: "address" },
-            { name: "amount", type: "uint256" },
-            { name: "requestId", type: "bytes32" },
-            { name: "deadline", type: "uint256" },
-        ],
-    },
-    domain: {
-        name: "AgentAccount",
-        version: "1",
-        chainId: 31337,
-        verifyingContract: A,
-    },
-    primaryType: "PaymentIntent",
-    message: {
-        account: A,
-        token: T,
-        recipient: R,
-        amount: "1250000000",
-        requestId: "0x" + "d4".repeat(32),
-        deadline: "1800000000",
-    },
-});
 type Api = ReturnType<typeof api>;
 
 const good = decodeIntent(api(), 31337)!;
@@ -132,11 +93,41 @@ for (const [k, v] of Object.entries({
     request_id: "0x" + "d5".repeat(32),
 }))
     ok(!matches(good, { ...shown, [k]: v }), "differs from the screen: " + k);
+const { request_id: _, ...without } = shown;
+ok(!matches(good, without as typeof shown), "a missing request id is refused");
 ok(
-    sameIntent(good, { ...good }) &&
-        !sameIntent(good, { ...good, deadline: good.deadline + 1n }),
-    "a changed deadline is another intent",
+    !matches(good, { ...shown, account: undefined as unknown as string }),
+    "a missing account is refused, not a crash",
 );
+
+// The page remembers every payment it showed, not only the open one.
+const seen = new Map<string, Intent>();
+const answer = (recipient = R) => ({
+    ...shown,
+    recipient,
+    typed_data: { ...api(), message: { ...api().message, recipient } },
+});
+const open = (id: string, a = answer(), row?: typeof shown) =>
+    checkIntent(seen, id, a, row, 31337);
+ok(open("a")?.recipient === R, "first shown: accepted");
+ok(!open("a", answer(T)), "changed while open: refused");
+ok(open("b", answer(T))?.recipient === T, "another payment is opened");
+ok(!open("a", answer(T)), "changed, after another one was open: still refused");
+ok(open("a")?.recipient === R, "back to what was shown: accepted");
+ok(
+    !open("a", { ...answer(), recipient: T }) &&
+        !open("c", { ...answer(), recipient: T }),
+    "typed data that differs from the screen: refused",
+);
+ok(
+    !open("c", answer(), { ...shown, amount: "1" }) &&
+        open("c", answer(), shown),
+    "typed data that differs from the queue: refused",
+);
+const later = answer();
+later.typed_data.message.deadline = "1800000001";
+ok(!open("a", later), "a changed deadline is another payment");
+
 ok(
     deadlineOk(good, good.deadline) &&
         deadlineOk(good, good.deadline - 87_000n) &&
@@ -158,8 +149,16 @@ for (const [raw, dec, want] of [
     ["1e3", 6, "?"],
 ] as const)
     ok(formatAmount(raw, dec) === want, `amount ${raw} (${dec}) = ${want}`);
+for (const [raw, dec] of [
+    [undefined, 6],
+    [1, 6],
+    ["1", -1],
+    ["1", 1.5],
+    ["1", 1e9],
+] as const)
+    ok(formatAmount(raw as string, dec) === "?", `amount ${raw} (${dec}): ?`);
 ok(
-    formatAmount(MAX, 18).replace(/[,.]/g, "") === MAX.toString(),
+    formatAmount(MAX.toString(), 18).replace(/[,.]/g, "") === MAX.toString(),
     "max uint256: every digit kept",
 );
 
@@ -178,3 +177,13 @@ ok(
     plain("a\r\n\n\n\n\nb\u00e9 \u05d0 <b>") === "a\n\nb\u00e9 \u05d0 <b>",
     "line breaks: at most two in a row, other text unchanged",
 );
+// Invisible or blank: fillers, joiner, variation selectors, Mongolian selectors, braille blank, tags.
+for (const c of [
+    0x115f, 0x1160, 0x3164, 0xffa0, 0x034f, 0xfe00, 0xfe0f, 0x180b, 0x180d,
+    0x2800, 0x200d, 0x2060, 0xe0041, 0xe0100,
+])
+    ok(
+        plain(`a${String.fromCodePoint(c)}b`) === "a\ufffdb",
+        `marked: U+${c.toString(16)}`,
+    );
+ok(plain(undefined) === "", "no text: empty, not a crash");

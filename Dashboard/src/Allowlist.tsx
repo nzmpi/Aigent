@@ -1,5 +1,4 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState, type MutableRefObject } from "react";
 import type { Hex } from "viem";
 import { isAllowed, mined, setRecipient } from "./chain.ts";
 import { short, type Intent } from "./intent.ts";
@@ -7,28 +6,36 @@ import { refused } from "./PaymentCard.tsx";
 import { Spinner } from "./ui.tsx";
 import type { Wallet } from "./wallet.ts";
 
+export interface Tx {
+    step: "wallet" | "pending" | "saved" | "failed" | "unknown";
+    hash?: Hex;
+    want?: boolean;
+    text?: string;
+}
+
 /**
  * Adds or removes the checked payment's (token, recipient) as an owner transaction. `allowed` is the contract's
- * own answer, and only that answer, read again after the transaction, counts as saved.
+ * own answer, and only that answer, read again after the transaction, counts as saved. The page keeps `tx`, so the
+ * hash outlives this component.
  */
 export function Allowlist({
     intent,
     allowed,
     wallet,
-    lock,
+    busy,
+    once,
+    tx,
+    setTx,
 }: {
     intent: Intent;
     allowed: boolean;
     wallet: Wallet;
-    lock: MutableRefObject<boolean>;
+    busy: boolean;
+    once: (f: () => Promise<void>) => void;
+    tx?: Tx;
+    setTx: (t: Tx) => void;
 }) {
     const qc = useQueryClient();
-    const [tx, setTx] = useState<{
-        step: "wallet" | "pending" | "saved" | "failed" | "unknown";
-        hash?: Hex;
-        want?: boolean;
-        text?: string;
-    }>();
 
     // A wallet can replace or cancel a transaction, so the receipt alone proves nothing.
     async function follow(hash: Hex, want: boolean) {
@@ -49,40 +56,40 @@ export function Allowlist({
         }
         void qc.invalidateQueries({ queryKey: ["chain"] });
     }
-    async function change() {
-        if (lock.current) return;
-        lock.current = true;
-        setTx({ step: "wallet" });
-        let hash: Hex;
-        try {
-            hash = await setRecipient(
-                wallet.provider,
-                wallet.address,
-                intent,
-                !allowed,
-            );
-        } catch (e) {
-            return setTx({
-                step: "failed",
-                text: refused(e)
-                    ? "Wallet refused. Nothing changed."
-                    : "Not saved. Nothing changed.",
-            });
-        } finally {
-            lock.current = false;
-        }
-        await follow(hash, !allowed);
-    }
+    const change = () =>
+        once(async () => {
+            setTx({ step: "wallet" });
+            let hash: Hex;
+            try {
+                hash = await setRecipient(
+                    wallet.provider,
+                    wallet.address,
+                    intent,
+                    !allowed,
+                );
+            } catch (e) {
+                return setTx({
+                    step: "failed",
+                    text: refused(e)
+                        ? "Wallet refused. Nothing changed."
+                        : "Not saved. Nothing changed.",
+                });
+            }
+            void follow(hash, !allowed); // mining needs no wallet: others may go on
+        });
 
-    const busy = tx?.step === "wallet" || tx?.step === "pending";
+    const open =
+        tx?.step === "wallet" ||
+        tx?.step === "pending" ||
+        tx?.step === "unknown";
     return (
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
             <button
                 className="btn btn-ghost px-3.5 text-[13px]"
-                aria-disabled={busy || tx?.step === "unknown"}
-                onClick={() => !busy && tx?.step !== "unknown" && change()}
+                aria-disabled={busy || open} // not `disabled`: it would lose the keyboard's focus
+                onClick={() => !busy && !open && change()}
             >
-                {busy && <Spinner />}
+                {open && tx.step !== "unknown" && <Spinner />}
                 {allowed ? "Remove from allowlist" : "Add to allowlist"}
             </button>
             <span role="status" className="text-muted">
@@ -103,7 +110,7 @@ export function Allowlist({
                         <span className="font-mono">{short(tx.hash!)}</span>
                     </span>
                 ) : (
-                    "For later payments. Doesn't approve this one."
+                    "Later payments within the caps won't ask you. Doesn't approve this one."
                 )}
             </span>
             {tx?.step === "unknown" && (

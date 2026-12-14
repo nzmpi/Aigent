@@ -3,7 +3,9 @@ import type { EIP1193Provider } from "viem";
 import { ApiError, useApproval, useApprovals, type Row } from "./api.ts";
 import { CHAIN } from "./chain.ts";
 import { briefAmount, plain, short } from "./intent.ts";
-import { PaymentCard, progress, type Action } from "./PaymentCard.tsx";
+import { progress } from "./judge.ts";
+import type { Tx } from "./Allowlist.tsx";
+import { PaymentCard, type Action } from "./PaymentCard.tsx";
 import { Banner, clock, Dot, timeColor, useSecondsLeft } from "./ui.tsx";
 import { usePayment } from "./usePayment.ts";
 import { useWallet } from "./wallet.ts";
@@ -178,15 +180,25 @@ export default function App() {
 
     const [actions, setActions] = useState<Record<string, Action>>({});
     const [toasts, setToasts] = useState<string[]>([]);
+    const [txs, setTxs] = useState<Record<string, Tx>>({});
+    // One wallet or backend call at a time. The ref stops a second click at once, the state shows it.
     const lock = useRef(false);
+    const [busy, setBusy] = useState(false);
+    async function once(f: () => Promise<void>) {
+        if (lock.current) return;
+        lock.current = true;
+        setBusy(true);
+        try {
+            await f();
+        } finally {
+            lock.current = false;
+            setBusy(false);
+        }
+    }
     const act = (id: string) => (a: Action) => {
         setActions((all) => ({ ...all, [id]: a }));
         if (a.mine) setToasts((t) => [...new Set([...t, id])]);
     };
-
-    const busy = Object.values(actions).some(
-        (a) => a.step && a.step !== "confirm",
-    );
 
     const p = usePayment(
         queue.find((r) => r.id === id),
@@ -224,6 +236,8 @@ export default function App() {
         jump.current = matchMedia("(max-width: 899px)").matches;
     }
 
+    const entry =
+        p.intent && p.intent.account + p.intent.token + p.intent.recipient;
     const state = d && progress(d, actions[d.id]?.mine);
     return (
         <>
@@ -361,10 +375,17 @@ export default function App() {
                                 wallet={wallet}
                                 action={actions[d.id] ?? {}}
                                 setAction={act(d.id)}
-                                lock={lock}
                                 busy={busy}
+                                once={once}
+                                tx={entry ? txs[entry] : undefined}
+                                setTx={(t) =>
+                                    entry &&
+                                    setTxs((all) => ({ ...all, [entry]: t }))
+                                }
                                 connect={
-                                    found[0] && (() => join(found[0].provider))
+                                    found.length === 1
+                                        ? () => join(found[0].provider)
+                                        : undefined
                                 }
                             />
                         ) : p.query.isError ? (

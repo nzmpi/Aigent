@@ -105,14 +105,6 @@ export const timeColor = (s: number) =>
             ? "text-warn"
             : "text-ink";
 
-export const at = (ms: number) =>
-    new Date(ms).toLocaleString("en", {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: false,
-    });
 export function ago(iso: string) {
     const m = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60_000));
     return m < 1

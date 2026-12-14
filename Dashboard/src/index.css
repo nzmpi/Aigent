@@ -41,7 +41,7 @@
 
 @layer components {
     .btn {
-        @apply inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-transparent px-5 text-sm font-semibold whitespace-nowrap transition duration-160 ease-in-out active:scale-98 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100;
+        @apply inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-transparent px-5 text-sm font-semibold whitespace-nowrap transition duration-160 ease-in-out active:scale-98 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:active:scale-100;
     }
     .btn-primary {
         @apply bg-ink text-bg enabled:hover:bg-white;

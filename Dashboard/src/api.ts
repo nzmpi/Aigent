@@ -71,9 +71,11 @@ async function call<T>(path: string, body?: object): Promise<T> {
     return json as T;
 }
 
+// The answer names the new state: the page shows that one, never its own guess.
 export const approve = (id: string, signature: string) =>
-    call(`/${id}/approve`, { signature });
-export const reject = (id: string) => call(`/${id}/reject`, {});
+    call<{ state: Row["state"] }>(`/${id}/approve`, { signature });
+export const reject = (id: string) =>
+    call<{ state: Row["state"] }>(`/${id}/reject`, {});
 
 const POLL_MS = 2_000;
 export const useApprovals = () =>
