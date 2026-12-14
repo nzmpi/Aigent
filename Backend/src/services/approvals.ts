@@ -71,7 +71,8 @@ const payableUntil = sql<
 /**
  * Requests for the same payment (account, token, recipient, amount) that are still open, or were decided in the
  * last 24 hours, so the owner does not pay twice. One that reverted can still be paid until its signed deadline
- * (D26): those come first, then the latest. At most 4: the agent decides how many there are.
+ * (D26): those come first, then paid ones and those on their way, then the latest. At most 4: the agent decides how
+ * many there are, so its newer requests must not push out one that was paid.
  */
 // shortcut: scans payment_requests by state and time; add an index on (account_id, recipient) if it gets slow.
 export const equalPayments = (db: Database, p: Approval["p"]) =>
@@ -92,7 +93,11 @@ export const equalPayments = (db: Database, p: Approval["p"]) =>
                 sql`(${paymentRequests.state} not in ('confirmed', 'rejected', 'expired', 'failed') or ${paymentRequests.updatedAt} > now() - interval '24 hours')`,
             ),
         )
-        .orderBy(sql`${payableUntil} is null`, desc(paymentRequests.updatedAt))
+        .orderBy(
+            sql`${payableUntil} is null`,
+            sql`${paymentRequests.state} not in ('confirmed', 'included', 'submitted', 'queued')`,
+            desc(paymentRequests.updatedAt),
+        )
         .limit(4);
 
 export const approvalIntent = (a: Pick<Approval, "p" | "account">) =>

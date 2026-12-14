@@ -1049,6 +1049,12 @@ try {
         !(await equal(e1.id)).length,
         "equal payments: another amount, recipient or token does not count",
     );
+    const B = await mkAgent("beta", owner);
+    await ask({ ...same, acct: B });
+    ok(
+        !(await equal(e1.id)).length,
+        "equal payments: another account's does not count",
+    );
     const e2 = await ask(same);
     await set(e2.id, { updatedAt: ago(48) });
     ok(
@@ -1085,6 +1091,19 @@ try {
             many[1].payable_until === null,
         "equal payments: at most 4, a reverted one that can still be paid first",
     );
+    for (const state of [
+        "confirmed",
+        "included",
+        "submitted",
+        "queued",
+    ] as const) {
+        await set(e2.id, { state, reason: null, updatedAt: ago(1) });
+        const [top] = await equal(e1.id);
+        ok(
+            top.state === state && top.payable_until === null,
+            `equal payments: ${state} is not pushed out by newer requests`,
+        );
+    }
 
     // 12c. The settings script: at most 24 hours.
     const settings = (...args: string[]) =>
