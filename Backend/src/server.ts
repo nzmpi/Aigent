@@ -24,6 +24,7 @@ const ai: AiDeps | undefined =
                   guardDay: config.GUARD_LLM_DAILY_LIMIT,
                   guardMinute: config.GUARD_LLM_MINUTE_LIMIT,
                   agentHour: config.AI_CHECKS_PER_AGENT_HOUR,
+                  agentMinute: config.AI_CHECKS_PER_AGENT_MINUTE,
               },
               usdc: config.USDC_ADDRESS,
           }

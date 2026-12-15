@@ -41,6 +41,22 @@ const host = createServer((req, res) => {
         seen.push({ model: body.model, body });
         const m = body.model === "guard" ? mode.guard : mode.check;
         if (m === "hang") return;
+        // Slow but in time: concurrent requests overlap.
+        if (m === "slow")
+            return void setTimeout(
+                () =>
+                    reply(
+                        res,
+                        body.model === "guard"
+                            ? "0.0003"
+                            : JSON.stringify({
+                                  verdict: "consistent",
+                                  reason: "ok",
+                                  summary: "ok",
+                              }),
+                    ),
+                600,
+            );
         if (m === "400")
             return void res
                 .writeHead(400)
@@ -76,6 +92,7 @@ const limits = {
     guardDay: 100,
     guardMinute: 100,
     agentHour: 100,
+    agentMinute: 100,
 };
 const deps = (l: Partial<AiDeps["limits"]> = {}, o: Partial<AiDeps> = {}) => ({
     guard: createLlm({ baseUrl, model: "guard" }),
@@ -369,6 +386,15 @@ try {
         replay.id === first.id && replay.state === "queued",
         "same key: replay, not a repeat",
     );
+    const twins = await Promise.all([
+        pay({ amount: 7_500_000n }),
+        pay({ amount: 7_500_000n }),
+    ]);
+    ok(
+        twins.filter((t) => t.state === "queued").length <= 1 &&
+            twins.some((t) => t.reason === "repeat_payment"),
+        "two equal payments at once under new keys: at most one pays",
+    );
     ok(
         (await pay({ amount: 7_000_000n }, deps(), a2)).state === "queued",
         "same payment by another agent: not a repeat",
@@ -482,6 +508,44 @@ try {
             b2.reason === "ai_unavailable" &&
             other.state === "queued",
         "hourly share per agent: the burst agent is held, another agent is checked",
+    );
+    // Replays of one key while it is still being checked count as calls: they spend one agent share, not more.
+    set("slow", "slow");
+    const a4 = await mkAgent(4);
+    const one = req({}, a4);
+    seen = [];
+    const replays = await Promise.all(
+        Array.from({ length: 8 }, () =>
+            intakePayment(db, one, NOW, deps({ agentHour: 2 })),
+        ),
+    );
+    const calls4 = await db
+        .select()
+        .from(s.aiCalls)
+        .where(eq(s.aiCalls.agentId, a4.agent.id));
+    ok(
+        new Set(replays.map((r) => r.id)).size === 1 &&
+            calls4.length <= 4 &&
+            seen.length <= 4,
+        `8 concurrent replays of one key: one agent share (${calls4.length} calls)`,
+    );
+    // Per-agent minute share: a burst cannot take the guard's minute from the others.
+    set("0.0003", "consistent");
+    const a5 = await mkAgent(5);
+    const minute = deps({ agentMinute: 3 });
+    const m3 = [];
+    for (let j = 0; j < 3; j++) m3.push(await pay({}, minute, a5));
+    const m4 = await pay({}, minute, a5);
+    ok(
+        m3.every((p) => p.state === "queued") &&
+            m4.reason === "ai_unavailable" &&
+            seen.length === 0,
+        "agent minute share: 4th payment in a minute held, no call",
+    );
+    const next = await pay({}, minute, a2);
+    ok(
+        next.state === "queued" && models() === "guard,check",
+        "agent minute share: another agent is still checked",
     );
 
     // The sweep finishes a request left in `received` through the same check.

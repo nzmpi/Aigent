@@ -42,8 +42,10 @@ const schema = z.object({
     CHECK_LLM_DAILY_LIMIT: z.coerce.number().int().min(0).default(100),
     GUARD_LLM_DAILY_LIMIT: z.coerce.number().int().min(0).default(100),
     GUARD_LLM_MINUTE_LIMIT: z.coerce.number().int().min(0).default(10),
-    // Payments one agent may have checked per rolling hour, so one agent's burst cannot spend the day.
+    // Calls per model one agent may make per rolling hour and minute, so one agent's burst cannot spend the
+    // day or the guard's minute for the others. A replay of the same key counts again.
     AI_CHECKS_PER_AGENT_HOUR: z.coerce.number().int().min(0).default(10),
+    AI_CHECKS_PER_AGENT_MINUTE: z.coerce.number().int().min(0).default(3),
     KEY_ENCRYPTION_PASSWORD: z.string().min(32).optional(),
 });
 

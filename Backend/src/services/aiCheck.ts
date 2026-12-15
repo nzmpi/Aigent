@@ -19,7 +19,9 @@ export interface AiDeps {
         checkDay: number;
         guardDay: number;
         guardMinute: number;
+        // Per agent and model: calls, not payments, so replays of one key spend the same share.
         agentHour: number;
+        agentMinute: number;
     };
     usdc?: string;
 }
@@ -57,6 +59,8 @@ async function takeQuota(
     kinds: ("guard" | "check")[],
     autoPay: boolean,
 ) {
+    const agentCount = (kind: string, window: string) =>
+        sql<number>`(count(*) filter (where ${aiCalls.agentId} = ${p.agentId} and ${aiCalls.kind} = ${kind} and ${aiCalls.createdAt} > now() - ${window}::interval))::int`;
     return db.transaction(async (tx) => {
         await tx.execute(sql`select pg_advisory_xact_lock(${QUOTA_LOCK})`);
         const [c] = await tx
@@ -64,19 +68,27 @@ async function takeQuota(
                 guardDay: sql<number>`(count(*) filter (where ${aiCalls.kind} = 'guard'))::int`,
                 guardMin: sql<number>`(count(*) filter (where ${aiCalls.kind} = 'guard' and ${aiCalls.createdAt} > now() - interval '1 minute'))::int`,
                 checkDay: sql<number>`(count(*) filter (where ${aiCalls.kind} = 'check'))::int`,
-                agentHour: sql<number>`(count(distinct ${aiCalls.paymentId}) filter (where ${aiCalls.agentId} = ${p.agentId} and ${aiCalls.createdAt} > now() - interval '1 hour'))::int`,
+                guardHour: agentCount("guard", "1 hour"),
+                guardAgentMin: agentCount("guard", "1 minute"),
+                checkHour: agentCount("check", "1 hour"),
+                checkAgentMin: agentCount("check", "1 minute"),
             })
             .from(aiCalls)
             .where(sql`${aiCalls.createdAt} > now() - interval '1 day'`);
         const { limits: l } = ai;
         const fits = (used: number, limit: number) =>
             used + 1 <= limit - (autoPay ? 0 : Math.ceil(limit * RESERVE));
+        // One agent's burst stays within its own hourly and minute share, so the others keep theirs.
+        const agentFits = (hour: number, min: number) =>
+            hour + 1 <= l.agentHour && min + 1 <= l.agentMinute;
         if (
-            c.agentHour + 1 > l.agentHour ||
             (kinds.includes("guard") &&
                 (!fits(c.guardDay, l.guardDay) ||
-                    c.guardMin + 1 > l.guardMinute)) ||
-            (kinds.includes("check") && !fits(c.checkDay, l.checkDay))
+                    c.guardMin + 1 > l.guardMinute ||
+                    !agentFits(c.guardHour, c.guardAgentMin))) ||
+            (kinds.includes("check") &&
+                (!fits(c.checkDay, l.checkDay) ||
+                    !agentFits(c.checkHour, c.checkAgentMin)))
         )
             return null;
         return tx
