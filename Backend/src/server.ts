@@ -1,7 +1,33 @@
 import { buildApp } from "./app.js";
 import type { ApprovalDeps } from "./approvals.js";
 import { config } from "./config.js";
+import { createLlm } from "./llm/client.js";
 import type { McpDeps } from "./mcp.js";
+import type { AiDeps } from "./services/aiCheck.js";
+
+// AI check (M6): same host and key as the demo agent's LLM_*, its own models. Neither model set: no check.
+const llm = (model?: string) =>
+    model
+        ? createLlm({
+              baseUrl: config.LLM_BASE_URL,
+              model,
+              apiKey: config.LLM_API_KEY,
+          })
+        : undefined;
+const ai: AiDeps | undefined =
+    config.CHECK_LLM_MODEL || config.GUARD_LLM_MODEL
+        ? {
+              guard: llm(config.GUARD_LLM_MODEL),
+              check: llm(config.CHECK_LLM_MODEL),
+              limits: {
+                  checkDay: config.CHECK_LLM_DAILY_LIMIT,
+                  guardDay: config.GUARD_LLM_DAILY_LIMIT,
+                  guardMinute: config.GUARD_LLM_MINUTE_LIMIT,
+                  agentHour: config.AI_CHECKS_PER_AGENT_HOUR,
+              },
+              usdc: config.USDC_ADDRESS,
+          }
+        : undefined;
 
 // MCP server (M4) and approvals API (M5): need the database and the chain.
 let mcp: McpDeps | undefined;
@@ -16,6 +42,7 @@ if (config.DATABASE_URL) {
         chainTime: async () => (await getClient().getBlock()).timestamp,
         maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
         usdc: config.USDC_ADDRESS,
+        ai,
     };
     approvals = {
         db,
@@ -62,6 +89,7 @@ if (config.KEY_ENCRYPTION_PASSWORD && config.EXECUTOR_INTERVAL_MS) {
             stuckMs: config.TX_STUCK_MS,
             intentTtlSeconds: config.INTENT_TTL_SECONDS,
             receivedGraceMs: config.RECEIVED_GRACE_MS,
+            ai,
         },
         config.EXECUTOR_INTERVAL_MS,
         app.log,

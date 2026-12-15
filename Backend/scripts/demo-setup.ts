@@ -110,6 +110,8 @@ const [agent] = await db
         agentId: demo.agentIds[0].toLowerCase(),
         name: "demo-agent",
         owner: demo.owner.toLowerCase(),
+        // For the AI check (M6); change it with `npm run approval-settings -- task`.
+        task: "Pays for dataset storage, compute and API credits of a research project, in USDC, to the allowlisted vendors.",
     })
     .returning({ id: agents.id });
 const apiKey = await createAgentKey(db, agent.id);

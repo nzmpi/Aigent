@@ -35,6 +35,15 @@ const schema = z.object({
     // Set by the M4 benchmark.
     LLM_MODEL: z.string().optional(),
     LLM_API_KEY: z.string().optional(),
+    // AI check (M6) on the same host and key as LLM_*. Unset: no check. Prompt-guard model: scans the agent's text first.
+    CHECK_LLM_MODEL: z.string().optional(),
+    GUARD_LLM_MODEL: z.string().optional(),
+    // Requests per rolling 24 h (and per minute for the guard) that the host allows; counted in ai_calls.
+    CHECK_LLM_DAILY_LIMIT: z.coerce.number().int().min(0).default(100),
+    GUARD_LLM_DAILY_LIMIT: z.coerce.number().int().min(0).default(100),
+    GUARD_LLM_MINUTE_LIMIT: z.coerce.number().int().min(0).default(10),
+    // Payments one agent may have checked per rolling hour, so one agent's burst cannot spend the day.
+    AI_CHECKS_PER_AGENT_HOUR: z.coerce.number().int().min(0).default(10),
     KEY_ENCRYPTION_PASSWORD: z.string().min(32).optional(),
 });
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, lt, ne, sql } from "drizzle-orm";
 import type { PgDatabase, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { encodeAbiParameters, isAddress, keccak256 } from "viem";
 import {
@@ -12,7 +12,8 @@ import {
     reservations,
 } from "../db/schema.js";
 import { AppError, errLog } from "../errors.js";
-import { decide, hardRule, type Policy } from "./rules.js";
+import { aiReview, type AiDeps } from "./aiCheck.js";
+import { decide, hardRule, type Hold, type Policy } from "./rules.js";
 
 // node-postgres db or a transaction.
 export type Database = PgDatabase<any, any, any>;
@@ -87,14 +88,15 @@ async function loadPolicy(
 
 /**
  * Takes a payment request from `received` to queued | awaiting_approval | rejected (D9).
- * Order: idempotency, then hard rules (snapshot, no lock), then reservation and state move under
- * the account row lock (finishReceived). `chainTime` = latest block.timestamp (D5), from the caller.
+ * Order: idempotency, then hard rules (snapshot, no lock), the repeat rule and the AI check (M6), then
+ * reservation and state move under the account row lock (finishReceived). `chainTime` = latest block.timestamp (D5), from the caller.
  * Returns the payment_requests row. Same key + same body replays it; other body is a 409.
  */
 export async function intakePayment(
     db: Database,
     input: PaymentInput,
     chainTime: bigint | (() => Promise<bigint>),
+    ai?: AiDeps,
 ) {
     const i = validate(input);
     const [acct] = await db
@@ -175,33 +177,118 @@ export async function intakePayment(
             return row;
         }
     } else now = chainTime;
-    return finishReceived(db, row, now);
+    return finishReceived(db, row, now, ai);
 }
 
 type Payment = typeof paymentRequests.$inferSelect;
 
+// What decide() needs besides the amount. Under the account lock in the state move; a snapshot before it.
+async function ruleInputs(
+    db: Database,
+    p: Pick<Payment, "accountId" | "token" | "recipient">,
+    windowIndex: bigint,
+) {
+    const policy = await loadPolicy(db, p.accountId, p.token);
+    const allowlisted =
+        (
+            await db
+                .select({ r: accountRecipients.recipient })
+                .from(accountRecipients)
+                .where(
+                    and(
+                        eq(accountRecipients.accountId, p.accountId),
+                        eq(accountRecipients.token, p.token),
+                        eq(accountRecipients.recipient, p.recipient),
+                    ),
+                )
+        ).length > 0;
+    const [res] = await db
+        .select({ reserved: reservations.reserved })
+        .from(reservations)
+        .where(
+            and(
+                eq(reservations.accountId, p.accountId),
+                eq(reservations.token, p.token),
+                eq(reservations.windowIndex, windowIndex),
+            ),
+        );
+    return { policy, allowlisted, reserved: BigInt(res?.reserved ?? 0) };
+}
+
+export const REPEAT_WINDOW_SECONDS = 600;
+
 /**
- * Hard rules, then reservation and the state move out of `received`, one transaction. Idempotent: a
- * request no longer in `received` is returned as it is. A move to `queued` enqueues its submit job.
+ * D29: another request of the same agent for the same token, recipient and amount within 10 minutes of this one,
+ * in any state (a reverted one can still pay, D26; a confirmed one paid, D25). Concurrent twins see each other,
+ * since each row is committed before this runs: both go to approval.
+ */
+async function isRepeat(db: Database, p: Payment) {
+    const [r] = await db
+        .select({ id: paymentRequests.id })
+        .from(paymentRequests)
+        .where(
+            and(
+                eq(paymentRequests.agentId, p.agentId),
+                eq(paymentRequests.recipient, p.recipient),
+                eq(paymentRequests.token, p.token),
+                eq(paymentRequests.amount, p.amount),
+                ne(paymentRequests.id, p.id),
+                sql`${paymentRequests.createdAt} > ${p.createdAt}::timestamptz - make_interval(secs => ${REPEAT_WINDOW_SECONDS})`,
+            ),
+        )
+        .limit(1);
+    return !!r;
+}
+
+/**
+ * Hard rules, then the repeat rule and the AI check (both outside any lock, as the LLM may take seconds), then
+ * reservation and the state move out of `received`, one transaction. Idempotent: a request no longer in
+ * `received` is returned as it is. A move to `queued` enqueues its submit job.
  */
 export async function finishReceived(
     db: Database,
     row: Payment,
     chainTime: bigint,
+    ai?: AiDeps,
 ) {
     const windowIndex = chainTime / 86_400n;
     const { id } = row;
     const i = { ...row, amount: BigInt(row.amount) };
     const acct = { id: row.accountId };
-    // 2. Hard rules, fail fast without taking the account lock.
+    // 2. Hard rules, fail fast without taking the account lock. No LLM call for a rejected request.
     const hard = hardRule(await loadPolicy(db, acct.id, i.token), i.amount);
 
-    // 3. State move, one transaction.
+    // 3. Repeat rule (cheap, no AI), then the AI check. Either can only hold a payment that would pay.
+    let hold: Hold | null = null;
+    let verdict = {};
+    if (!hard) {
+        if (await isRepeat(db, row)) hold = "repeat_payment";
+        else if (ai) {
+            // Snapshot: spend the quota mainly on payments that would pay without the owner.
+            const s = await ruleInputs(db, row, windowIndex);
+            const snap = decide(s.policy, s.allowlisted, s.reserved, i.amount);
+            const r = await aiReview(
+                db,
+                ai,
+                row,
+                snap.state === "queued",
+                s.allowlisted,
+            );
+            hold = r.hold;
+            verdict = {
+                aiVerdict: r.verdict ?? null,
+                aiReason: r.reason ?? null,
+                aiSummary: r.summary ?? null,
+            };
+        }
+    }
+
+    // 4. State move, one transaction.
     return db.transaction(async (tx) => {
         const move = async (set: PgUpdateSetSource<typeof paymentRequests>) => {
             const [r] = await tx
                 .update(paymentRequests)
-                .set({ ...set, updatedAt: sql`now()` })
+                .set({ ...set, ...verdict, updatedAt: sql`now()` })
                 .where(
                     and(
                         eq(paymentRequests.id, id),
@@ -237,36 +324,12 @@ export async function finishReceived(
             .for("update");
         if (cur.state !== "received") return cur;
 
-        const policy = await loadPolicy(tx, acct.id, i.token);
-        const allowlisted =
-            (
-                await tx
-                    .select({ r: accountRecipients.recipient })
-                    .from(accountRecipients)
-                    .where(
-                        and(
-                            eq(accountRecipients.accountId, acct.id),
-                            eq(accountRecipients.token, i.token),
-                            eq(accountRecipients.recipient, i.recipient),
-                        ),
-                    )
-            ).length > 0;
-        const [res] = await tx
-            .select({ reserved: reservations.reserved })
-            .from(reservations)
-            .where(
-                and(
-                    eq(reservations.accountId, acct.id),
-                    eq(reservations.token, i.token),
-                    eq(reservations.windowIndex, windowIndex),
-                ),
-            );
-        const d = decide(
-            policy,
-            allowlisted,
-            BigInt(res?.reserved ?? 0),
-            i.amount,
-        );
+        const s = await ruleInputs(tx, row, windowIndex);
+        let d = decide(s.policy, s.allowlisted, s.reserved, i.amount);
+        // A hold sends to approval a payment that would pay now. One the snapshot saw going to approval anyway
+        // was checked only while quota was left; if it would pay by now, its ai_unavailable holds it too.
+        if (d.state === "queued" && hold)
+            d = { state: "awaiting_approval", reason: hold };
 
         if (d.state === "awaiting_approval") {
             const [{ ttl }] = await tx
@@ -317,6 +380,7 @@ export async function sweepReceived(
     db: Database,
     chainTime: bigint,
     olderThanMs: number,
+    ai?: AiDeps,
 ) {
     const stale = await db
         .select()
@@ -330,6 +394,6 @@ export async function sweepReceived(
                 ),
             ),
         );
-    for (const r of stale) await finishReceived(db, r, chainTime);
+    for (const r of stale) await finishReceived(db, r, chainTime, ai);
     return stale.length;
 }

@@ -17,9 +17,11 @@ import {
 } from "./db/schema.js";
 import { AppError, errLog } from "./errors.js";
 import { agentForKey } from "./services/agentKeys.js";
+import type { AiDeps } from "./services/aiCheck.js";
 import { OWNER_REJECTED } from "./services/approvals.js";
 import { intakePayment, type Database } from "./services/intake.js";
 import { accountBalance } from "./services/ledger.js";
+import { tokenInfo } from "./tokens.js";
 
 export interface McpDeps {
     db: Database;
@@ -29,17 +31,11 @@ export interface McpDeps {
     maxPerMinute: number;
     // From our own config (D24), never from a token contract: a fake token could call itself USDC.
     usdc?: string;
+    // AI check (M6). Unset: none.
+    ai?: AiDeps;
 }
 
-export const ETH_ZERO = "0x" + "00".repeat(20);
-// Unknown token: no symbol, no decimals.
-export const tokenInfo = (deps: { usdc?: string }, token: string) => {
-    const t = token.toLowerCase();
-    if (t === ETH_ZERO) return { symbol: "ETH", decimals: 18 };
-    if (deps.usdc && t === deps.usdc.toLowerCase())
-        return { symbol: "USDC", decimals: 6 };
-    return {};
-};
+export { ETH_ZERO, tokenInfo } from "./tokens.js";
 
 const ADDRESS = z
     .string()
@@ -243,6 +239,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                         purpose: i.purpose,
                     },
                     deps.chainTime,
+                    deps.ai,
                 );
                 return view(p, a.address);
             },
@@ -276,6 +273,8 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
 function meaning(p: typeof paymentRequests.$inferSelect) {
     if (p.state === "rejected" && p.reason === OWNER_REJECTED)
         return "The owner refused it. Nothing was paid. Do not request it again.";
+    if (p.state === "awaiting_approval" && p.reason === "repeat_payment")
+        return "You asked for the same payment (token, recipient, amount) in the last 10 minutes under another idempotency key, so the owner must approve it. Nothing is paid yet. Do not request it again; check later with get_payment.";
     if (p.state === "queued" && p.ownerSig)
         return "The owner approved it. It will be sent on chain.";
     // Set only by a revert. The signature is public and unused, so anyone can still send it.
@@ -284,11 +283,17 @@ function meaning(p: typeof paymentRequests.$inferSelect) {
     return MEANING[p.state];
 }
 
-function view(p: typeof paymentRequests.$inferSelect, account: string) {
+// The agent never learns that the AI check held it, nor its verdict, reason or score: it could tune an attack.
+const AGENT_REASON: Record<string, string> = {
+    ai_flagged: "owner_review",
+    ai_unavailable: "owner_review",
+};
+
+export function view(p: typeof paymentRequests.$inferSelect, account: string) {
     return {
         payment_id: p.id,
         state: p.state,
-        reason: p.reason,
+        reason: (p.reason && AGENT_REASON[p.reason]) ?? p.reason,
         meaning: meaning(p),
         ...(p.state === "awaiting_approval" && {
             approval_expires_at: p.approvalExpiresAt,

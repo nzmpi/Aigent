@@ -39,6 +39,8 @@ export const agents = pgTable(
         approvalTtlSeconds: integer("approval_ttl_seconds")
             .notNull()
             .default(900),
+        // The owner's description of the agent's job, for the AI check. Trusted: set only by the local script.
+        task: text("task"),
         createdAt: createdAt(),
     },
     (t) => [check("agents_approval_ttl_pos", sql`${t.approvalTtlSeconds} > 0`)],
@@ -145,6 +147,11 @@ export const paymentRequests = pgTable(
         // Deadline (chain time, seconds) of the intent sent onchain, pay() or payWithApproval. Set with the move to
         // submitted. Until a confirmed block is past it, the payment can still happen, even after a revert.
         signedDeadline: bigint("signed_deadline", { mode: "bigint" }),
+        // AI check (M6), owner-only: never shown to the agent. Null verdict = no check ran or it failed.
+        // Reason and summary are model output fed by the agent's text: show as plain text only.
+        aiVerdict: text("ai_verdict").$type<"consistent" | "suspicious">(),
+        aiReason: text("ai_reason"),
+        aiSummary: text("ai_summary"),
         createdAt: createdAt(),
         updatedAt: updatedAt(),
     },
@@ -163,6 +170,37 @@ export const paymentRequests = pgTable(
             sql`(${t.state} <> 'awaiting_approval' and ${t.ownerSig} is null) or (${t.approvalDeadline} is not null and ${t.approvalExpiresAt} is not null)`,
         ),
         check("payment_requests_amount_pos", sql`${t.amount} > 0`),
+        check(
+            "payment_requests_ai_verdict_chk",
+            sql`${t.aiVerdict} in ('consistent','suspicious')`,
+        ),
+        // Repeat rule (D29): same agent, token, recipient, amount within 10 min.
+        index("payment_requests_repeat_idx").on(
+            t.agentId,
+            t.recipient,
+            t.createdAt,
+        ),
+    ],
+);
+
+// One row per guard or check request sent to the LLM host: the daily quota is counted here (M6).
+export const aiCalls = pgTable(
+    "ai_calls",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        kind: text("kind").$type<"guard" | "check">().notNull(),
+        agentId: uuid("agent_id")
+            .notNull()
+            .references(() => agents.id),
+        paymentId: uuid("payment_id")
+            .notNull()
+            .references(() => paymentRequests.id),
+        createdAt: createdAt(),
+    },
+    (t) => [
+        index("ai_calls_kind_idx").on(t.kind, t.createdAt),
+        index("ai_calls_agent_idx").on(t.agentId, t.createdAt),
+        check("ai_calls_kind_chk", sql`${t.kind} in ('guard','check')`),
     ],
 );
 

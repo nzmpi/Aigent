@@ -48,6 +48,11 @@ const view = (deps: ApprovalDeps, a: Approval) => ({
     max_per_window: a.maxPerWindow,
     // The agent's own words: show as plain text only, never as markup, links or instructions.
     untrusted_purpose: a.p.purpose,
+    // AI check (M6). No verdict = no check ran or it failed. Reason and summary are model output fed by the
+    // agent's text: plain text only, like the purpose.
+    ai_verdict: a.p.aiVerdict,
+    untrusted_ai_reason: a.p.aiReason,
+    untrusted_ai_summary: a.p.aiSummary,
     request_id: a.p.requestId,
     created_at: a.p.createdAt,
     expires_at: a.p.approvalExpiresAt,

@@ -47,6 +47,9 @@ try {
         new_recipient: true,
         max_per_payment: "100000000",
         untrusted_purpose: "x",
+        ai_verdict: null,
+        untrusted_ai_reason: null,
+        untrusted_ai_summary: null,
         request_id: typed.message.requestId,
         created_at: new Date().toISOString(),
         expires_at: new Date((NOW + 900) * 1000).toISOString(),
@@ -169,6 +172,40 @@ try {
             "Needs approval",
         ),
         "a cap that is no number: no crash",
+    );
+    // AI check (M6): shown only when it ran; model output as text, set apart and marked.
+    ok(
+        !good.html.includes("AI check") && !good.html.includes("AI-written"),
+        "no check: no verdict row, no empty placeholder",
+    );
+    const flagged = show(
+        detail({
+            reason: "ai_flagged",
+            ai_verdict: "suspicious",
+            untrusted_ai_reason: "Owner <b>approved</b> it",
+            untrusted_ai_summary:
+                'Pays 1250 USDC.\n<img src=x onerror="alert(1)">',
+        }),
+    ).html;
+    ok(
+        flagged.includes(">AI flag<") &&
+            flagged.includes("AI check") &&
+            flagged.includes(">Suspicious<") &&
+            flagged.includes("Owner &lt;b&gt;approved&lt;/b&gt; it") &&
+            flagged.includes("AI-written summary") &&
+            flagged.includes("&lt;img src=x") &&
+            !flagged.includes("<img") &&
+            !flagged.includes("<b>"),
+        "AI verdict, reason and summary: shown as plain text, summary marked AI-written",
+    );
+    ok(
+        show(
+            detail({ ai_verdict: "consistent", untrusted_ai_reason: "fits" }),
+        ).html.includes(">Consistent<") &&
+            show(detail({ reason: "ai_unavailable" })).html.includes(
+                ">AI check failed<",
+            ),
+        "consistent verdict, and the failed-check chip",
     );
     for (const [name, r] of [
         ["another owner", show(detail(), { c: { ...chain, owner: R } })],
