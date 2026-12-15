@@ -64,6 +64,13 @@
       "when": 1797344975417,
       "tag": "0008_ai_check",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1797365196522,
+      "tag": "0009_ai_calls_once",
+      "breakpoints": true
     }
   ]
 }

@@ -200,6 +200,8 @@ export const aiCalls = pgTable(
     (t) => [
         index("ai_calls_kind_idx").on(t.kind, t.createdAt),
         index("ai_calls_agent_idx").on(t.agentId, t.createdAt),
+        // At most one guard and one check call per payment, across processes.
+        uniqueIndex("ai_calls_payment_kind_unique").on(t.paymentId, t.kind),
         check("ai_calls_kind_chk", sql`${t.kind} in ('guard','check')`),
     ],
 );

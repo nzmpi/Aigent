@@ -509,25 +509,34 @@ try {
             other.state === "queued",
         "hourly share per agent: the burst agent is held, another agent is checked",
     );
-    // Replays of one key while it is still being checked count as calls: they spend one agent share, not more.
+    // Each payment is checked once: concurrent retries of one key get no call and fail safe.
     set("slow", "slow");
     const a4 = await mkAgent(4);
     const one = req({}, a4);
     seen = [];
     const replays = await Promise.all(
-        Array.from({ length: 8 }, () =>
-            intakePayment(db, one, NOW, deps({ agentHour: 2 })),
-        ),
+        Array.from({ length: 8 }, () => intakePayment(db, one, NOW, deps())),
     );
     const calls4 = await db
         .select()
         .from(s.aiCalls)
         .where(eq(s.aiCalls.agentId, a4.agent.id));
+    const byKind = (k: string) => calls4.filter((c) => c.kind === k).length;
     ok(
         new Set(replays.map((r) => r.id)).size === 1 &&
-            calls4.length <= 4 &&
-            seen.length <= 4,
-        `8 concurrent replays of one key: one agent share (${calls4.length} calls)`,
+            byKind("guard") === 1 &&
+            byKind("check") <= 1 &&
+            seen.length <= 2 &&
+            replays.some((r) => r.reason === "ai_unavailable"),
+        `8 concurrent calls with one key: one guard and one check call (${seen.length} calls), retries held`,
+    );
+    seen = [];
+    const later = await intakePayment(db, one, NOW, deps());
+    ok(
+        later.id === replays[0].id &&
+            later.state === replays.at(-1)!.state &&
+            seen.length === 0,
+        "retry after the decision: the decided row, no call",
     );
     // Per-agent minute share: a burst cannot take the guard's minute from the others.
     set("0.0003", "consistent");
@@ -576,6 +585,43 @@ try {
             swept.reason === "ai_flagged" &&
             models() === "guard,check",
         "sweep: same check, suspicious held",
+    );
+
+    // A crash mid-check leaves a `received` row with its ai_calls: the sweep makes no second call and holds it.
+    set("0.0003", "consistent");
+    const [crashed] = await db
+        .insert(s.paymentRequests)
+        .values({
+            agentId: a2.agent.id,
+            accountId: a2.acct.id,
+            idempotencyKey: "crashed",
+            requestHash: "h",
+            requestId: "0x" + "78".repeat(32),
+            token: USDC,
+            recipient: R,
+            amount: "12346",
+            purpose: "dataset storage",
+            state: "received",
+        })
+        .returning();
+    await db.insert(s.aiCalls).values(
+        (["guard", "check"] as const).map((kind) => ({
+            kind,
+            agentId: a2.agent.id,
+            paymentId: crashed.id,
+        })),
+    );
+    seen = [];
+    await sweepReceived(db, NOW, 0, deps());
+    const [after] = await db
+        .select()
+        .from(s.paymentRequests)
+        .where(eq(s.paymentRequests.id, crashed.id));
+    ok(
+        after.state === "awaiting_approval" &&
+            after.reason === "ai_unavailable" &&
+            seen.length === 0,
+        "sweep after a crash mid-check: no second call, held",
     );
 
     // What the agent sees: approval, no verdict, reason, summary or score.

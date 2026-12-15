@@ -75,6 +75,16 @@ async function takeQuota(
             })
             .from(aiCalls)
             .where(sql`${aiCalls.createdAt} > now() - interval '1 day'`);
+        // Each payment is checked once: a retry while the first call runs, or a sweep after a crash mid-check,
+        // gets no call and goes to approval. A guard flag gives back only the check slot; its guard row stays.
+        const [done] = await tx
+            .select({ id: aiCalls.id })
+            .from(aiCalls)
+            .where(
+                and(eq(aiCalls.paymentId, p.id), inArray(aiCalls.kind, kinds)),
+            )
+            .limit(1);
+        if (done) return null;
         const { limits: l } = ai;
         const fits = (used: number, limit: number) =>
             used + 1 <= limit - (autoPay ? 0 : Math.ceil(limit * RESERVE));
