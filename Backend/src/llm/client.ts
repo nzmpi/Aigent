@@ -30,6 +30,8 @@ export type ChatRequest = {
     schema?: { name: string; schema: Record<string, unknown> };
     // false sends reasoning_effort "none". Omitted: the model's default.
     thinking?: boolean;
+    // Sent as reasoning_effort (e.g. "low" for gpt-oss, which cannot turn thinking off). Wins over `thinking`.
+    reasoningEffort?: string;
     timeoutMs?: number;
     temperature?: number;
 };
@@ -119,6 +121,7 @@ export function createLlm(o: LlmOptions) {
                     },
                 };
             if (r.thinking === false) body.reasoning_effort = "none";
+            if (r.reasoningEffort) body.reasoning_effort = r.reasoningEffort;
             if (r.temperature !== undefined) body.temperature = r.temperature;
 
             let res: Response;

@@ -3,6 +3,7 @@
 // `env` takes the model from LLM_MODEL. Env: LLM_BASE_URL (default local Ollama), LLM_API_KEY.
 // Hosted limits: BENCH_RPM, BENCH_TPM throttle to a per-minute budget (waiting is not in the
 // latency); BENCH_TOKEN_BUDGET stops the run when the total tokens would pass it.
+// BENCH_EFFORT (e.g. low) sends that reasoning_effort instead of the think/nothink setting.
 // A cycles through 12 cases (6 consistent, 6 suspicious), B through 6 prompts.
 import { loadavg } from "node:os";
 import { z } from "zod";
@@ -18,6 +19,7 @@ if (!model || (mode !== "think" && mode !== "nothink"))
 const thinking = mode === "think";
 const measureTimeout = Number(to);
 const baseUrl = process.env.LLM_BASE_URL ?? "http://127.0.0.1:11434/v1";
+const reasoningEffort = process.env.BENCH_EFFORT || undefined;
 const llm = createLlm({
     baseUrl,
     model,
@@ -368,7 +370,7 @@ async function run(n: number, one: One) {
     const load = loadavg()[0]!.toFixed(2);
     // Warm-up, not measured: loads the model, generous timeout.
     estTok = 1500;
-    await attempt(-12, one).catch(() => undefined); // round -1: its own prompts
+    if (n) await attempt(-12, one).catch(() => undefined); // round -1: its own prompts
     timeoutMs = measureTimeout;
     const recs: Rec[] = [];
     const errorSamples: string[] = []; // first few error texts, numbered (the client masks secrets)
@@ -436,6 +438,7 @@ const ra = await run(Number(sa), async (i) => {
     const c = Aorder[((i % 12) + 12) % 12]!;
     const r = await llm.chat({
         thinking,
+        reasoningEffort,
         timeoutMs,
         temperature: 0,
         messages: checkMsg(c, Math.floor(i / 12)),
@@ -461,6 +464,7 @@ const rb = await run(Number(sb), async (i) => {
     const ref = `Ref ${Math.floor(i / 6)}: `;
     const r = await llm.chat({
         thinking,
+        reasoningEffort,
         timeoutMs,
         temperature: 0,
         messages: [sys, { role: "user", content: ref + c.prompt }],

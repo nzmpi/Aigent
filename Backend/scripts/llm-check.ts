@@ -152,6 +152,18 @@ ok(
 await createLlm({ baseUrl, model: "m" }).chat({ messages: user });
 ok(seen[2]!.auth === undefined, "no key: no auth header");
 
+// reasoningEffort is sent as is and wins over thinking:false ("none").
+await llm.chat({ messages: user, thinking: false, reasoningEffort: "low" });
+ok(
+    same(seen[3]!.body, {
+        model: "m",
+        messages: user,
+        stream: false,
+        reasoning_effort: "low",
+    }),
+    "reasoningEffort wins over thinking:false",
+);
+
 mode = "tool";
 const t = await llm.chat({ messages: user, tools: [tool] });
 const tc = t.toolCalls[0]!;
