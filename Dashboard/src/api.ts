@@ -24,6 +24,10 @@ export interface Row {
     new_recipient: boolean;
     max_per_payment: string | null;
     untrusted_purpose: string;
+    // AI check (M6). Null = no check ran or it failed. Reason and summary are model output fed by the agent's text.
+    ai_verdict: "consistent" | "suspicious" | null;
+    untrusted_ai_reason: string | null;
+    untrusted_ai_summary: string | null;
     request_id: string;
     created_at: string;
     expires_at: string;

@@ -139,17 +139,17 @@ try {
         "over per-payment cap: awaiting_approval",
     );
     ok(
-        (await states({ amount: 100n })) === "queued:null" &&
-            (await states({ amount: 41n })) ===
+        (await states({ amount: 99n })) === "queued:null" &&
+            (await states({ amount: 42n })) ===
                 "awaiting_approval:over_window_cap",
         "over window cap: awaiting_approval",
     );
-    ok((await reserved(a2.id, USDC)) === 210n, "reserved 210 of 250");
+    ok((await reserved(a2.id, USDC)) === 209n, "reserved 209 of 250");
     ok(
         (
             await intakePayment(
                 db,
-                req({ accountId: a2.id, amount: 100n }),
+                req({ accountId: a2.id, amount: 98n }),
                 W + 1n,
             )
         ).state === "queued",
@@ -204,9 +204,20 @@ try {
         "replay of received takes the reservation",
     );
 
-    // Race 1: 60 concurrent distinct requests of 10 vs cap 250 on a1.
+    // Race 1: 60 concurrent distinct requests of 10 vs cap 250 on a1, each to its own recipient (D29 repeat rule).
+    const to = (j: number) =>
+        "0x" + (0x5000 + j).toString(16).padStart(40, "0");
+    await db.insert(s.accountRecipients).values(
+        Array.from({ length: 60 }, (_, j) => ({
+            accountId: a1.id,
+            token: USDC,
+            recipient: to(j),
+        })),
+    );
     const race = await Promise.all(
-        Array.from({ length: 60 }, () => intakePayment(db, req(), W)),
+        Array.from({ length: 60 }, (_, j) =>
+            intakePayment(db, req({ recipient: to(j) }), W),
+        ),
     );
     const queued = race.filter((r) => r.state === "queued").length;
     ok(queued === 25, `race: exactly 25 of 60 queued (got ${queued})`);
@@ -222,7 +233,7 @@ try {
     ok((await reserved(a1.id, USDC)) === 250n, "race: reserved == cap");
 
     // Race 2: same key + same body, 30 at once, on a fresh window.
-    const same = req();
+    const same = req({ amount: 11n });
     const twins = await Promise.all(
         Array.from({ length: 30 }, () => intakePayment(db, same, W + 5n)),
     );
@@ -232,7 +243,7 @@ try {
         "idempotency race: one request, all callers see queued",
     );
     ok(
-        (await reserved(a1.id, USDC, W + 5n)) === 10n,
+        (await reserved(a1.id, USDC, W + 5n)) === 11n,
         "idempotency race: reserved once",
     );
 

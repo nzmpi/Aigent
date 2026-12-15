@@ -43,6 +43,9 @@ export function judge(
 export function reasonChip(d: Detail, i: Intent | null) {
     if (d.reason === "recipient_not_allowlisted") return null;
     if (d.reason === "over_window_cap") return "Over daily limit";
+    if (d.reason === "ai_flagged") return "AI flag";
+    if (d.reason === "ai_unavailable") return "AI check failed";
+    if (d.reason === "repeat_payment") return "Repeat payment";
     const cap = uint(d.max_per_payment);
     if (d.reason !== "over_payment_cap" || !cap || !i) return "Needs approval";
     const tenths = (i.amount * 10n) / cap;

@@ -173,7 +173,13 @@ try {
     const chainTime = async () =>
         (await pub.getBlock({ blockTag: "latest" })).timestamp;
     const windowIndex = async () => (await chainTime()) / 86_400n;
-    const intake = async (amount = 1n, accountId = A, agentRow = agent.id) =>
+    // Default amounts differ, so the repeat rule (D29) holds none of them.
+    let auto = 61n;
+    const intake = async (
+        amount = auto++,
+        accountId = A,
+        agentRow = agent.id,
+    ) =>
         intakePayment(
             db,
             {
@@ -482,7 +488,7 @@ try {
         "revert, then paid in time: confirmed, reservation kept, posted once",
     );
     // 6b. Nobody does. Only a confirmed block past the deadline fails it.
-    const f6 = await revert(50n);
+    const f6 = await revert(51n);
     await test.setNextBlockTimestamp({ timestamp: f6.deadline });
     await mine(CONF + 1);
     await test.setNextBlockTimestamp({ timestamp: f6.deadline + 100n });
@@ -499,7 +505,7 @@ try {
     ok(
         g6.state === "failed" &&
             g6.reason?.startsWith("reverted onchain") &&
-            (await reserved(A, f6.p.windowIndex!)) === f6.held - 50n,
+            (await reserved(A, f6.p.windowIndex!)) === f6.held - 51n,
         "deadline passed in a confirmed block: failed, reservation released once",
     );
 
@@ -547,7 +553,7 @@ try {
         timestamp: (day8 + 1n) * 86_400n - 600n,
     });
     await mine(1);
-    const r8 = await revert(50n);
+    const r8 = await revert(52n);
     ok(
         r8.p.windowIndex === day8 && r8.deadline === (day8 + 1n) * 86_400n - 1n,
         "near midnight: signed deadline is the end of the reserved window",
@@ -566,7 +572,7 @@ try {
     await confirm();
     ok(
         (await row(r8.p.id)).state === "failed" &&
-            (await reserved(A, day8)) === r8.held - 50n &&
+            (await reserved(A, day8)) === r8.held - 52n &&
             (await reserved(A, day8 + 1n)) === 60n,
         "failed after midnight: released in the old window only",
     );
@@ -662,7 +668,7 @@ try {
     await send(acct2, acctAbi, "revokeSessionKey", [revokedKey]);
     const longKey = await createKey(db, "session", PW);
     await send(acct2, acctAbi, "addSessionKey", [longKey, 2n ** 39n]);
-    const p10 = await intake(7n, acc2.id, agent2.id);
+    const p10 = await intake(8n, acc2.id, agent2.id);
     await submitQueued(db, pub, o, log);
     const call = decodeFunctionData({
         abi: acctAbi,

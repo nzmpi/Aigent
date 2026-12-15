@@ -35,6 +35,9 @@ const WHY: Record<string, string> = {
     recipient_not_allowlisted: "Recipient not on the allowlist",
     over_payment_cap: "Over the per-payment cap",
     over_window_cap: "Over the 24-hour limit",
+    ai_flagged: "The AI check flagged it",
+    ai_unavailable: "The AI check failed, timed out or was out of quota",
+    repeat_payment: "Same payment by this agent in the last 10 minutes",
 };
 function Countdown({ d }: { d: Detail }) {
     const left = useSecondsLeft(d.expires_at);
@@ -375,7 +378,13 @@ export function PaymentCard({
                             {p.symbol}
                         </span>
                     </h2>
-                    {pending && reason && <Chip tone="warn">{reason}</Chip>}
+                    {pending && reason && (
+                        <Chip
+                            tone={d.reason === "ai_flagged" ? "danger" : "warn"}
+                        >
+                            {reason}
+                        </Chip>
+                    )}
                 </div>
                 {pending && <Countdown d={d} />}
             </div>
@@ -436,7 +445,43 @@ export function PaymentCard({
                         </span>
                     </Term>
                 )}
+                {d.ai_verdict && (
+                    <Term name="AI check">
+                        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                            {d.ai_verdict === "suspicious" ? (
+                                <Chip tone="danger">Suspicious</Chip>
+                            ) : (
+                                <Chip tone="info">Consistent</Chip>
+                            )}
+                            {/* Model output fed by the agent's text: text node only. */}
+                            <span
+                                dir="ltr"
+                                className="min-w-0 wrap-anywhere [unicode-bidi:isolate]"
+                            >
+                                {plain(d.untrusted_ai_reason ?? "")}
+                            </span>
+                        </div>
+                    </Term>
+                )}
             </dl>
+
+            {pending && d.untrusted_ai_summary && (
+                <section
+                    aria-label="Summary, AI-written"
+                    className="mt-5 rounded-[14px] border border-dashed border-strong px-4 py-3.5"
+                >
+                    <p className="mb-1.5 text-xs font-semibold text-muted">
+                        AI-written summary · from the agent's words, may be
+                        wrong
+                    </p>
+                    <p
+                        dir="ltr"
+                        className="text-[13px] wrap-anywhere whitespace-pre-wrap [unicode-bidi:isolate]"
+                    >
+                        {plain(d.untrusted_ai_summary)}
+                    </p>
+                </section>
+            )}
 
             {pending && <EqualPayments list={d.equal_payments} />}
 

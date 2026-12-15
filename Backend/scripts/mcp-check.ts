@@ -545,7 +545,11 @@ try {
         );
         // New request with the node down: the saved row comes back as `received`, with its id.
         const nd = () =>
-            call(c2, "request_payment", pay({ idempotency_key: "nd" }));
+            call(
+                c2,
+                "request_payment",
+                pay({ idempotency_key: "nd", amount: "51" }),
+            );
         const nw = await nd();
         ok(
             nw.data?.state === "received" &&
@@ -580,12 +584,12 @@ try {
             done.data?.payment_id === nw.data.payment_id &&
                 done.data.state === "queued" &&
                 (await jobsFor()) === 1 &&
-                (await reservedNow()) === r0 + 50n,
+                (await reservedNow()) === r0 + 51n,
             "sweep queues it once: one job, one reservation",
         );
         // Nothing is added after the sweep.
         ok(
-            (await jobsFor()) === 1 && (await reservedNow()) === r0 + 50n,
+            (await jobsFor()) === 1 && (await reservedNow()) === r0 + 51n,
             "retry after sweep adds nothing",
         );
     } finally {

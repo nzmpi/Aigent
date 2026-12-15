@@ -25,6 +25,7 @@ import {
 } from "../db/schema.js";
 import { errLog, errText } from "../errors.js";
 import { sweepExpired } from "./approvals.js";
+import type { AiDeps } from "./aiCheck.js";
 import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
 import { failPayment, withPayment } from "./watcher.js";
@@ -42,6 +43,8 @@ export interface ExecOpts {
     intentTtlSeconds: number;
     // Requests left in `received` this long are finished by the sweep.
     receivedGraceMs: number;
+    // The same AI check as the MCP server's: the sweep must hold what intake would hold.
+    ai?: AiDeps;
     pw?: string; // key store password override, tests only
 }
 
@@ -528,7 +531,7 @@ export async function executeOnce(
 ) {
     await sweepExpired(db); // first: it needs no node
     const block = await client.getBlock({ blockTag: "latest" });
-    await sweepReceived(db, block.timestamp, o.receivedGraceMs);
+    await sweepReceived(db, block.timestamp, o.receivedGraceMs, o.ai);
     await ensureRelayers(db, client);
     await tendRelayers(db, client, o, log);
     await submitQueued(db, client, o, log);
