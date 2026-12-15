@@ -1,1 +1,80 @@
 @import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+/* Tokens: docs/design/dashboard-handoff.md. Dark only. */
+@theme {
+    --font-sans: "Geist Variable", Inter, system-ui, sans-serif;
+    --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+    --color-bg: #0c0d10;
+    --color-card: #15171c;
+    --color-raised: #1c1f26;
+    --color-hover: #1a1d23;
+    --color-line: #23262e;
+    --color-control: #2a2e37;
+    --color-strong: #3a3f4b;
+    --color-ink: #f2f3f5;
+    --color-muted: #9aa1ad;
+    --color-info: #9cc8ff;
+    --color-info-bg: #14223a;
+    --color-warn: #f5b84a;
+    --color-warn-bg: #2a2110;
+    --color-danger: #ff8a8a;
+    --color-danger-bg: #2a1517;
+    --color-danger-line: #5a2a2e;
+    --color-solid-danger: #d13438;
+    --color-ok: #4ade80;
+    --color-ok-bg: #0f2a1a;
+}
+
+@layer base {
+    html {
+        color-scheme: dark;
+    }
+    body {
+        @apply bg-bg text-ink font-sans text-sm leading-normal antialiased;
+    }
+    :focus-visible {
+        @apply outline-2 outline-offset-2 outline-info;
+    }
+}
+
+@layer components {
+    .btn {
+        @apply inline-flex min-h-11 min-w-11 cursor-pointer items-center justify-center gap-2 rounded-xl border border-transparent px-5 text-sm font-semibold whitespace-nowrap transition duration-160 ease-in-out active:scale-98 disabled:cursor-not-allowed disabled:opacity-40 disabled:active:scale-100 aria-disabled:cursor-not-allowed aria-disabled:opacity-40 aria-disabled:active:scale-100;
+    }
+    .btn-primary {
+        @apply bg-ink text-bg enabled:hover:bg-white;
+    }
+    .btn-ghost {
+        @apply bg-raised border-control enabled:hover:bg-[#242833];
+    }
+    .btn-danger {
+        @apply border-danger-line text-danger enabled:hover:bg-danger-bg;
+    }
+    .btn-solid-danger {
+        @apply bg-solid-danger text-white;
+    }
+    .chip {
+        @apply inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap;
+    }
+    .card {
+        @apply bg-card border-line rounded-[20px] border;
+    }
+    .skeleton {
+        @apply bg-line rounded-lg;
+        animation: pulse 1.4s ease-in-out infinite;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+        animation: none !important;
+        transition: none !important;
+    }
+    .btn:active {
+        scale: none;
+    }
+}

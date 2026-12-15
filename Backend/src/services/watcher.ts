@@ -560,7 +560,7 @@ export function startWatcher(
                 await reconcileOnce(db, client, o.usdc, log);
             }
         } catch (e) {
-            log.error(errLog(e));
+            log.error(`watcher: pass failed: ${errLog(e)}`);
         } finally {
             running = false;
         }

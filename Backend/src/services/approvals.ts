@@ -1,4 +1,4 @@
-import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
 import type { Hex, PublicClient } from "viem";
 import { simulateApproval, toIntent } from "../chain/account.js";
 import {
@@ -62,6 +62,43 @@ export async function getApproval(db: Database, id: string) {
     if (!r) throw new AppError("Approval not found", 404, "not_found");
     return r;
 }
+
+// Unix seconds, for a reverted payment whose signature still pays.
+const payableUntil = sql<
+    string | null
+>`case when ${paymentRequests.state} = 'submitted' and ${paymentRequests.reason} is not null then ${paymentRequests.signedDeadline}::text end`;
+
+/**
+ * Requests for the same payment (account, token, recipient, amount) that are still open, or were decided in the
+ * last 24 hours, so the owner does not pay twice. One that reverted can still be paid until its signed deadline
+ * (D26): those come first, then paid ones and those on their way, then the latest. At most 4: the agent decides how
+ * many there are, so its newer requests must not push out one that was paid.
+ */
+// shortcut: scans payment_requests by state and time; add an index on (account_id, recipient) if it gets slow.
+export const equalPayments = (db: Database, p: Approval["p"]) =>
+    db
+        .select({
+            state: paymentRequests.state,
+            updated_at: paymentRequests.updatedAt,
+            payable_until: payableUntil,
+        })
+        .from(paymentRequests)
+        .where(
+            and(
+                ne(paymentRequests.id, p.id),
+                eq(paymentRequests.accountId, p.accountId),
+                eq(paymentRequests.token, p.token),
+                eq(paymentRequests.recipient, p.recipient),
+                eq(paymentRequests.amount, p.amount),
+                sql`(${paymentRequests.state} not in ('confirmed', 'rejected', 'expired', 'failed') or ${paymentRequests.updatedAt} > now() - interval '24 hours')`,
+            ),
+        )
+        .orderBy(
+            sql`${payableUntil} is null`,
+            sql`${paymentRequests.state} not in ('confirmed', 'included', 'submitted', 'queued')`,
+            desc(paymentRequests.updatedAt),
+        )
+        .limit(4);
 
 export const approvalIntent = (a: Pick<Approval, "p" | "account">) =>
     toIntent(a.p, a.account, a.p.approvalDeadline!);

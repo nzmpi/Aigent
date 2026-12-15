@@ -67,6 +67,7 @@ jobs:
       - name: Check formatting
         run: npm run format && git diff --exit-code -- .
       - run: npm run build
+      - run: npm test
 
   contracts:
     runs-on: ubuntu-latest

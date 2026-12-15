@@ -593,16 +593,19 @@ try {
     }
 
     // An unexpected failure inside a tool gives a generic message, not the raw error.
+    const sig = "ab".repeat(65);
+    const logged: string[] = [];
     const flaky = await start(10_000, {
         db: new Proxy(db, {
             get: (t, k) =>
                 k === "transaction"
                     ? () => {
-                          throw new Error("secret tx failure");
+                          throw new Error(`secret tx failure 0x${sig}`);
                       }
                     : Reflect.get(t, k),
         }),
     });
+    flaky.app.log.error = (l: unknown) => void logged.push(String(l));
     try {
         const c3 = new Client({ name: "check", version: "1.0.0" });
         await c3.connect(
@@ -619,6 +622,15 @@ try {
         ok(
             g.err && g.text === "Internal error. Try again later.",
             "tool failure: generic error",
+        );
+        ok(
+            logged.length === 1 &&
+                logged[0].startsWith(
+                    "mcp tool failed: secret tx failure [cut]\n",
+                ) &&
+                /\n {4}at .*:\d+:\d+/.test(logged[0]) &&
+                !logged[0].includes(sig),
+            "tool failure: logged with its cause and frames, no signature",
         );
     } finally {
         await flaky.app.close();

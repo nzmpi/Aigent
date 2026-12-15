@@ -8,6 +8,7 @@ import {
     createPublicClient,
     createTestClient,
     createWalletClient,
+    custom,
     erc20Abi,
     http,
     keccak256,
@@ -22,7 +23,7 @@ import { foundry } from "viem/chains";
 import * as s from "../src/db/schema.js";
 import { createKey } from "../src/services/keystore.js";
 import { accountBalance } from "../src/services/ledger.js";
-import { watchOnce } from "../src/services/watcher.js";
+import { startWatcher, watchOnce } from "../src/services/watcher.js";
 import { freshDb, ok } from "./lib/harness.js";
 
 const ETH = "0x0000000000000000000000000000000000000000";
@@ -722,6 +723,36 @@ try {
         );
     ok(pu2.hardCeiling === "777", "replay keeps hard_ceiling");
     ok((await state(p1.id)).state === "confirmed", "replay keeps states");
+
+    // The loop logs a node failure through errLog: which part, the cause, frames, no signature.
+    const secret = "ab".repeat(65);
+    const refusing = createPublicClient({
+        transport: custom(
+            {
+                request: async () => {
+                    throw new Error(`refused 0x${secret}`);
+                },
+            },
+            { retryCount: 0 },
+        ),
+    }) as PublicClient;
+    const line = await new Promise<unknown>((error) =>
+        startWatcher(
+            db,
+            refusing,
+            { usdc, factory, confirmations: CONF, fromBlock: 0n },
+            3_600_000,
+            { error },
+        ),
+    );
+    ok(
+        typeof line === "string" &&
+            line.startsWith("watcher: pass failed: ") &&
+            line.includes("refused [cut]") &&
+            /\n {4}at .*:\d+:\d+/.test(line) &&
+            !line.includes(secret),
+        "loop failure: logged with its part, cause and frames, no signature",
+    );
 } finally {
     await drop();
     anvil.kill();
