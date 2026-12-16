@@ -422,6 +422,30 @@ export function PaymentCard({
                         />
                     )}
                 </Term>
+                {d.x402_pay_to && (
+                    <Term name="Then pays">
+                        {/* x402 (M7): "To" is the agent's payer wallet, which passes the amount on to this server. */}
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono break-all">
+                                {plain(d.x402_pay_to)}
+                            </span>
+                            {!d.x402_pay_to_allowlisted && (
+                                <Chip tone="warn">
+                                    <Warning size={12} /> Not on the allowlist
+                                </Chip>
+                            )}
+                        </div>
+                        <p className="mt-1 text-xs text-muted">
+                            x402 server, for this URL (agent's words):
+                        </p>
+                        <div
+                            dir="ltr"
+                            className="font-mono text-[13px] break-all [unicode-bidi:isolate]"
+                        >
+                            {plain(d.untrusted_x402_url)}
+                        </div>
+                    </Term>
+                )}
                 {d.simulation && (
                     <Term name="Balance">
                         <span className="wrap-anywhere tabular-nums">

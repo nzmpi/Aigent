@@ -41,9 +41,16 @@ export const agents = pgTable(
             .default(900),
         // The owner's description of the agent's job, for the AI check. Trusted: set only by the local script.
         task: text("task"),
+        // x402 (M7): the agent's payer EOA (D6), a key_store hot_wallet. Null = no pay_http.
+        hotWallet: text("hot_wallet").unique(),
+        // Highest x402 price pay_http accepts for this agent, USDC smallest units. Set only by the local script.
+        x402MaxPrice: bigAmount("x402_max_price").notNull().default("1000000"),
         createdAt: createdAt(),
     },
-    (t) => [check("agents_approval_ttl_pos", sql`${t.approvalTtlSeconds} > 0`)],
+    (t) => [
+        check("agents_approval_ttl_pos", sql`${t.approvalTtlSeconds} > 0`),
+        check("agents_x402_max_price_nonneg", sql`${t.x402MaxPrice} >= 0`),
+    ],
 );
 
 // One AgentAccount contract. An agent can have several (D15).
@@ -152,6 +159,13 @@ export const paymentRequests = pgTable(
         aiVerdict: text("ai_verdict").$type<"consistent" | "suspicious">(),
         aiReason: text("ai_reason"),
         aiSummary: text("ai_summary"),
+        // x402 (M7): set for a pay_http top-up. `recipient` is then the agent's hot wallet; the server is paid
+        // from there. pay_to is the server's recipient the policy checked; url is the agent's text (untrusted).
+        x402PayTo: text("x402_pay_to"),
+        x402Url: text("x402_url"),
+        // Set while an owner refund (x402_refunds) holds this payment's top-up: pay_http will not finish it.
+        // Cleared when that refund expires unused.
+        x402RefundId: uuid("x402_refund_id").references(() => x402Refunds.id),
         createdAt: createdAt(),
         updatedAt: updatedAt(),
     },
@@ -170,6 +184,10 @@ export const paymentRequests = pgTable(
             sql`(${t.state} <> 'awaiting_approval' and ${t.ownerSig} is null) or (${t.approvalDeadline} is not null and ${t.approvalExpiresAt} is not null)`,
         ),
         check("payment_requests_amount_pos", sql`${t.amount} > 0`),
+        check(
+            "payment_requests_x402_chk",
+            sql`(${t.x402PayTo} is null) = (${t.x402Url} is null)`,
+        ),
         check(
             "payment_requests_ai_verdict_chk",
             sql`${t.aiVerdict} in ('consistent','suspicious')`,
@@ -203,6 +221,66 @@ export const aiCalls = pgTable(
         // At most one guard and one check call per payment, across processes.
         uniqueIndex("ai_calls_payment_kind_unique").on(t.paymentId, t.kind),
         check("ai_calls_kind_chk", sql`${t.kind} in ('guard','check')`),
+    ],
+);
+
+// EIP-3009 authorizations the hot wallet signed (or was about to sign) for a pay_http payment (M7). At most one
+// may be usable at a time: a new one only after the last is settled, void (never signed) or past valid_before.
+export const x402Auths = pgTable(
+    "x402_auths",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        paymentId: uuid("payment_id")
+            .notNull()
+            .references(() => paymentRequests.id),
+        nonce: text("nonce").notNull().unique(),
+        // Chain time, seconds. The token refuses the authorization from this block timestamp on.
+        validBefore: bigint("valid_before", { mode: "bigint" }).notNull(),
+        // open = may be signed and usable; void = never signed; expired = past valid_before unused; settled = used.
+        status: text("status")
+            .$type<"open" | "void" | "expired" | "settled">()
+            .notNull(),
+        createdAt: createdAt(),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        index("x402_auths_payment_idx").on(t.paymentId),
+        check(
+            "x402_auths_status_chk",
+            sql`${t.status} in ('open','void','expired','settled')`,
+        ),
+    ],
+);
+
+// Owner refund of a hot wallet's leftover top-ups to one account (M7): an EIP-3009 transfer hot wallet -> account,
+// signed by the hot wallet and sent by a relayer through the executor (job x402_refund). The watcher books the
+// Transfer; the x402 sweep sets the final status once a confirmed block is past valid_before.
+export const x402Refunds = pgTable(
+    "x402_refunds",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        hotWallet: text("hot_wallet").notNull(),
+        token: text("token").notNull(),
+        amount: bigAmount("amount").notNull(),
+        nonce: text("nonce").notNull().unique(),
+        validBefore: bigint("valid_before", { mode: "bigint" }).notNull(),
+        // Moves money only to our own account; still never logged.
+        signature: text("signature").notNull(),
+        status: text("status")
+            .$type<"open" | "settled" | "expired">()
+            .notNull(),
+        createdAt: createdAt(),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        check("x402_refunds_amount_pos", sql`${t.amount} > 0`),
+        check(
+            "x402_refunds_status_chk",
+            sql`${t.status} in ('open','settled','expired')`,
+        ),
     ],
 );
 

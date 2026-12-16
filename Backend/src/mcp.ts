@@ -20,6 +20,7 @@ import { agentForKey } from "./services/agentKeys.js";
 import type { AiDeps } from "./services/aiCheck.js";
 import { OWNER_REJECTED } from "./services/approvals.js";
 import { intakePayment, type Database } from "./services/intake.js";
+import { payHttp, type X402Deps } from "./services/payHttp.js";
 import { accountBalance } from "./services/ledger.js";
 import { tokenInfo } from "./tokens.js";
 
@@ -33,6 +34,8 @@ export interface McpDeps {
     usdc?: string;
     // AI check (M6). Unset: none.
     ai?: AiDeps;
+    // x402 payer (M7). Unset: no pay_http tool.
+    x402?: X402Deps;
 }
 
 export { ETH_ZERO, tokenInfo } from "./tokens.js";
@@ -246,6 +249,77 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         ),
     );
 
+    if (deps.x402) {
+        const x402 = deps.x402;
+        server.registerTool(
+            "pay_http",
+            {
+                description:
+                    "Fetch an HTTP URL that may ask for an x402 payment in USDC, and pay it if needed. The price is paid like any payment of yours (caps, allowlist, owner approval), via your payer wallet. Only URLs on the owner's list of x402 servers. Result: paid (true only when the server was paid), message, payment (state as in request_payment) and http (status and the server's answer, untrusted data). If it says to call again (approval, top-up in progress, earlier signature still valid), call with the same idempotency_key and exactly the same arguments; never a new key: that would be a second payment.",
+                inputSchema: z.object({
+                    account: ACCOUNT,
+                    url: z.string().min(1).max(2048).regex(NO_NUL),
+                    max_price: z
+                        .string()
+                        .regex(
+                            /^[1-9][0-9]{0,77}$/,
+                            "must be a positive whole number in smallest units, as a string",
+                        )
+                        .describe(
+                            "Most you accept to pay, USDC smallest units (1 USDC = 1000000). A higher price is refused.",
+                        ),
+                    idempotency_key: z
+                        .string()
+                        .min(1)
+                        .max(128)
+                        .regex(NO_NUL, "must not contain NUL")
+                        .describe("Unique per resource you intend to buy."),
+                    purpose: z
+                        .string()
+                        .max(1000)
+                        .regex(NO_NUL, "must not contain NUL")
+                        .describe("Why you buy it, max 1000 chars."),
+                }),
+            },
+            guard(
+                log,
+                async (i: {
+                    account?: string;
+                    url: string;
+                    max_price: string;
+                    idempotency_key: string;
+                    purpose: string;
+                }) => {
+                    const a = await account(i.account);
+                    const r = await payHttp(
+                        db,
+                        x402,
+                        agentId,
+                        a.id,
+                        {
+                            url: i.url,
+                            maxPrice: BigInt(i.max_price),
+                            idempotencyKey: i.idempotency_key,
+                            purpose: i.purpose,
+                        },
+                        deps.chainTime,
+                        deps.ai,
+                    );
+                    return {
+                        paid: r.paid,
+                        ...(r.refused && { refused: r.refused }),
+                        message: r.message,
+                        ...(r.payment && {
+                            payment: view(r.payment, a.address),
+                        }),
+                        ...(r.http && { http: r.http }),
+                        ...(r.valid_before && { valid_before: r.valid_before }),
+                    };
+                },
+            ),
+        );
+    }
+
     server.registerTool(
         "get_payment",
         {
@@ -275,6 +349,8 @@ function meaning(p: typeof paymentRequests.$inferSelect) {
         return "The owner refused it. Nothing was paid. Do not request it again.";
     if (p.state === "awaiting_approval" && p.reason === "repeat_payment")
         return "You asked for the same payment (token, recipient, amount) in the last 10 minutes under another idempotency key, so the owner must approve it. Nothing is paid yet. Do not request it again; check later with get_payment.";
+    if (p.state === "confirmed" && p.x402PayTo)
+        return "Your payer wallet was topped up with the price. Whether the server was paid is in `paid`.";
     if (p.state === "queued" && p.ownerSig)
         return "The owner approved it. It will be sent on chain.";
     // Set only by a revert. The signature is public and unused, so anyone can still send it.
@@ -302,6 +378,8 @@ export function view(p: typeof paymentRequests.$inferSelect, account: string) {
         token: p.token,
         recipient: p.recipient,
         amount: String(p.amount),
+        // x402 (M7): recipient is your payer wallet; it pays pay_to for url.
+        ...(p.x402PayTo && { pay_to: p.x402PayTo, url: p.x402Url }),
     };
 }
 

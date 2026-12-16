@@ -21,8 +21,10 @@ import {
 import { errLog } from "../errors.js";
 import type { Database } from "./intake.js";
 import { reconcileOnce } from "./reconcile.js";
+import { sweepX402 } from "./x402Final.js";
 import {
     postFunding,
+    postHotWalletRefund,
     postHotWalletTopUp,
     postPayment,
     postWithdrawal,
@@ -164,6 +166,8 @@ export async function watchOnce(
                 target: chainCursors.name,
                 set: { block: safe, updatedAt: sql`now()` },
             });
+        // x402 (M7): late settles and refunds, final at the new cursor.
+        await sweepX402(db, client);
     }
 
     // Tail: Paid seen -> included; an included payment no longer in the tail was reorged out -> submitted.
@@ -329,13 +333,26 @@ async function applyFinal(c: Ctx, l: EventLog) {
         const at = l.args.to && c.born.get(lc(l.args.to));
         if (at !== undefined && l.blockNumber! < at) return;
         // Outflows are Paid / Withdrawn: counting their Transfer too would double-post.
-        if (addr === usdc && to && l.args.value !== undefined)
-            await postFunding(db, {
+        if (addr === usdc && to && l.args.value !== undefined) {
+            // From an agent hot wallet: a refund of leftover x402 top-ups (M7), not owner funding.
+            const [hot] = l.args.from
+                ? await db
+                      .select({ a: keyStore.address })
+                      .from(keyStore)
+                      .where(
+                          and(
+                              eq(keyStore.address, lc(l.args.from)),
+                              eq(keyStore.kind, "hot_wallet"),
+                          ),
+                      )
+                : [];
+            await (hot ? postHotWalletRefund : postFunding)(db, {
                 sourceKey,
                 accountId: to,
                 token: usdc,
                 amount: l.args.value,
             });
+        }
         return;
     }
 

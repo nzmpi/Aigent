@@ -8,15 +8,20 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { eq } from "drizzle-orm";
-import { bytesToHex } from "viem";
+import { and, eq } from "drizzle-orm";
+import { bytesToHex, createWalletClient, http, parseAbi } from "viem";
 import { mnemonicToAccount } from "viem/accounts";
 import { getClient } from "../src/chain/client.js";
 import { config } from "../src/config.js";
 import { db, pool } from "../src/db/index.js";
-import { accounts, agents, keyStore } from "../src/db/schema.js";
+import {
+    accountRecipients,
+    accounts,
+    agents,
+    keyStore,
+} from "../src/db/schema.js";
 import { createAgentKey } from "../src/services/agentKeys.js";
-import { importKey } from "../src/services/keystore.js";
+import { createKey, importKey } from "../src/services/keystore.js";
 import { accountBalance } from "../src/services/ledger.js";
 import { watchOnce } from "../src/services/watcher.js";
 
@@ -118,6 +123,36 @@ const apiKey = await createAgentKey(db, agent.id);
 await importKey(db, "session", hd(10).key, password);
 await importKey(db, "relayer", hd(5).key, password);
 
+// x402 (M7): the agent's payer wallet, and the local test server's payTo (mnemonic index 4), allowlisted for USDC.
+const hot = await createKey(db, "hot_wallet", password);
+await db.update(agents).set({ hotWallet: hot }).where(eq(agents.id, agent.id));
+const X402_PAY_TO = hd(4).address;
+const owner = createWalletClient({
+    account: mnemonicToAccount(MNEMONIC, { addressIndex: 1 }),
+    transport: http(config.RPC_URL),
+});
+await client.waitForTransactionReceipt({
+    hash: await owner.writeContract({
+        chain: null,
+        address: demo.accounts[0],
+        abi: parseAbi([
+            "struct RecipientUpdate { address token; address recipient; bool allowed; }",
+            "function setRecipients(RecipientUpdate[] updates)",
+        ]),
+        functionName: "setRecipients",
+        args: [
+            [
+                {
+                    token: dep.usdc,
+                    recipient: hot as `0x${string}`,
+                    allowed: true,
+                },
+                { token: dep.usdc, recipient: X402_PAY_TO, allowed: true },
+            ],
+        ],
+    }),
+});
+
 // 5. Let the watcher book the account, policy and funds (blocks are 1 s; 3 confirmations).
 const opts = {
     usdc: dep.usdc,
@@ -134,7 +169,19 @@ for (let i = 0; i < 60 && !funded; i++) {
         .from(accounts)
         .where(eq(accounts.address, account));
     funded =
-        !!a && (await accountBalance(db, a.id, dep.usdc.toLowerCase())) > 0n;
+        !!a &&
+        (await accountBalance(db, a.id, dep.usdc.toLowerCase())) > 0n &&
+        (
+            await db
+                .select()
+                .from(accountRecipients)
+                .where(
+                    and(
+                        eq(accountRecipients.accountId, a.id),
+                        eq(accountRecipients.recipient, hot),
+                    ),
+                )
+        ).length > 0;
     if (!funded) await new Promise((r) => setTimeout(r, 1000));
 }
 if (!funded) die("the watcher did not book the account in 60 s");
@@ -151,6 +198,8 @@ writeFileSync(
         `FACTORY_ADDRESS=${dep.factory}`,
         `KEY_ENCRYPTION_PASSWORD=${password}`,
         `AGENT_API_KEY=${apiKey}`,
+        // The local x402 test server (npm run x402-server); the only origin pay_http may fetch.
+        `X402_ALLOWED_ORIGINS=http://127.0.0.1:4021`,
         "",
     ].join("\n"),
     { mode: 0o600 },
@@ -160,6 +209,9 @@ console.log(`account   ${account}`);
 console.log(`usdc      ${dep.usdc}`);
 console.log(`allowlisted recipients: ${hd(2).address} ${hd(3).address}`);
 console.log("caps: 100 USDC per payment, 500 USDC per 24 h; balance 1000 USDC");
+console.log(
+    `x402: payer wallet ${hot}, test server payTo ${X402_PAY_TO} (both allowlisted); price ceiling 1 USDC`,
+);
 console.log(
     'next: npm run demo-server   (then, in another shell)   npm run demo-agent -- "<task>"',
 );

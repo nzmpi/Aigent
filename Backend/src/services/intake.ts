@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, eq, lt, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, lt, ne, sql } from "drizzle-orm";
 import type { PgDatabase, PgUpdateSetSource } from "drizzle-orm/pg-core";
 import { encodeAbiParameters, isAddress, keccak256 } from "viem";
 import {
@@ -8,6 +8,7 @@ import {
     accounts,
     agents,
     jobs,
+    keyStore,
     paymentRequests,
     reservations,
 } from "../db/schema.js";
@@ -26,6 +27,8 @@ export interface PaymentInput {
     recipient: string;
     amount: bigint;
     purpose: string;
+    // x402 (M7): `recipient` is the agent's hot wallet; the policy also checks the server's payTo.
+    x402?: { payTo: string; url: string };
 }
 
 const MAX_UINT256 = 2n ** 256n - 1n;
@@ -55,10 +58,19 @@ function validate(i: PaymentInput): PaymentInput {
         throw bad("Amount must be a positive uint256");
     if (typeof i.purpose !== "string" || i.purpose.length > 1000)
         throw bad("Purpose must be at most 1000 chars");
+    if (
+        i.x402 &&
+        (!isAddress(i.x402.payTo, { strict: false }) ||
+            /^0x0{40}$/i.test(i.x402.payTo) ||
+            typeof i.x402.url !== "string" ||
+            i.x402.url.length > 2048)
+    )
+        throw bad("Invalid x402 payTo or URL");
     return {
         ...i,
         token: i.token.toLowerCase(),
         recipient: i.recipient.toLowerCase(),
+        x402: i.x402 && { ...i.x402, payTo: i.x402.payTo.toLowerCase() },
     };
 }
 
@@ -108,6 +120,25 @@ export async function intakePayment(
         );
     if (!acct)
         throw new AppError("Unknown account for agent", 404, "not_found");
+    // A hot wallet is topped up only for an x402 payment (D6): funds sent to it any other way could not be spent
+    // by pay_http and would sit there outside the account's caps.
+    if (!i.x402) {
+        const [hot] = await db
+            .select({ a: keyStore.address })
+            .from(keyStore)
+            .where(
+                and(
+                    eq(keyStore.address, i.recipient),
+                    eq(keyStore.kind, "hot_wallet"),
+                ),
+            );
+        if (hot)
+            throw new AppError(
+                "Recipient is an agent payer wallet: it is topped up only by pay_http",
+                400,
+                "bad_request",
+            );
+    }
 
     // 1. Idempotency. The insert commits alone: the `received` transition.
     const requestHash = createHash("sha256")
@@ -118,6 +149,8 @@ export async function intakePayment(
                 i.recipient,
                 i.amount.toString(),
                 i.purpose,
+                // Only for x402: older hashes stay the same.
+                ...(i.x402 ? [i.x402.payTo, i.x402.url] : []),
             ]),
         )
         .digest("hex");
@@ -139,6 +172,8 @@ export async function intakePayment(
             recipient: i.recipient,
             amount: i.amount.toString(),
             purpose: i.purpose,
+            x402PayTo: i.x402?.payTo,
+            x402Url: i.x402?.url,
             state: "received",
         })
         .onConflictDoNothing({
@@ -185,23 +220,28 @@ type Payment = typeof paymentRequests.$inferSelect;
 // What decide() needs besides the amount. Under the account lock in the state move; a snapshot before it.
 async function ruleInputs(
     db: Database,
-    p: Pick<Payment, "accountId" | "token" | "recipient">,
+    p: Pick<Payment, "accountId" | "token" | "recipient" | "x402PayTo">,
     windowIndex: bigint,
 ) {
     const policy = await loadPolicy(db, p.accountId, p.token);
+    // x402 (D1, D6): both the hot wallet (the onchain recipient) and the server's payTo (the real one) must be on
+    // the allowlist. The contract checks only the hot wallet; payTo is checked here, by the backend.
+    const want = [p.recipient, ...(p.x402PayTo ? [p.x402PayTo] : [])];
     const allowlisted =
-        (
-            await db
-                .select({ r: accountRecipients.recipient })
-                .from(accountRecipients)
-                .where(
-                    and(
-                        eq(accountRecipients.accountId, p.accountId),
-                        eq(accountRecipients.token, p.token),
-                        eq(accountRecipients.recipient, p.recipient),
-                    ),
-                )
-        ).length > 0;
+        new Set(
+            (
+                await db
+                    .select({ r: accountRecipients.recipient })
+                    .from(accountRecipients)
+                    .where(
+                        and(
+                            eq(accountRecipients.accountId, p.accountId),
+                            eq(accountRecipients.token, p.token),
+                            inArray(accountRecipients.recipient, want),
+                        ),
+                    )
+            ).map((r) => r.r),
+        ).size === want.length;
     const [res] = await db
         .select({ reserved: reservations.reserved })
         .from(reservations)
@@ -232,6 +272,8 @@ async function isRepeat(db: Database, p: Payment) {
                 eq(paymentRequests.recipient, p.recipient),
                 eq(paymentRequests.token, p.token),
                 eq(paymentRequests.amount, p.amount),
+                // x402: same server too; every top-up goes to the same hot wallet. The URL is agent text: not compared.
+                sql`${paymentRequests.x402PayTo} is not distinct from ${p.x402PayTo}`,
                 ne(paymentRequests.id, p.id),
                 sql`${paymentRequests.createdAt} > ${p.createdAt}::timestamptz - make_interval(secs => ${REPEAT_WINDOW_SECONDS})`,
             ),

@@ -173,6 +173,23 @@ try {
         ),
         "a cap that is no number: no crash",
     );
+    // x402 (M7): the server the payer wallet pays, with its allowlist state; the URL as plain text.
+    ok(!good.html.includes("Then pays"), "no x402: no server row");
+    const x402 = show(
+        detail({
+            x402_pay_to: "0x" + "ab".repeat(20),
+            x402_pay_to_allowlisted: false,
+            untrusted_x402_url: "http://127.0.0.1:4021/<b>x</b>",
+        }),
+    ).html;
+    ok(
+        x402.includes("Then pays") &&
+            x402.includes("0x" + "ab".repeat(20)) &&
+            x402.includes("Not on the allowlist") &&
+            x402.includes("/&lt;b&gt;x&lt;/b&gt;") &&
+            !x402.includes("<b>"),
+        "x402: server and its allowlist state shown, URL as plain text",
+    );
     // AI check (M6): shown only when it ran; model output as text, set apart and marked.
     ok(
         !good.html.includes("AI check") && !good.html.includes("AI-written"),

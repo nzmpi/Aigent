@@ -641,6 +641,78 @@ try {
         "429 before a 400: the retry is not used up",
     );
 
+    // pay_http (M7) is a payment too: a refusal after the top-up shows the payment, so a new key for the same URL
+    // is stopped by the loop, and the listed state says the server was not paid.
+    const httpCalls: Record<string, unknown>[] = [];
+    const x402Mcp: McpLike = {
+        listTools: async () => ({
+            tools: [{ name: "pay_http", inputSchema: { type: "object" } }],
+        }),
+        callTool: async (p) => {
+            httpCalls.push(p.arguments);
+            return {
+                content: [
+                    {
+                        type: "text",
+                        text: JSON.stringify({
+                            paid: false,
+                            refused: "x402_quote_changed",
+                            message:
+                                "The server now asks 20000 instead of the approved 10000. Refused.",
+                            payment: {
+                                payment_id: "p1",
+                                state: "confirmed",
+                                amount: "10000",
+                            },
+                        }),
+                    },
+                ],
+            };
+        },
+    };
+    const U = "http://127.0.0.1:4021/q";
+    const t0 = await run(
+        (r) =>
+            r.n === 1
+                ? {
+                      calls: [
+                          [
+                              "pay_http",
+                              {
+                                  idempotency_key: "h1",
+                                  url: U,
+                                  max_price: "50000",
+                                  purpose: "q",
+                              },
+                          ],
+                      ],
+                  }
+                : r.n === 2
+                  ? {
+                        calls: [
+                            [
+                                "pay_http",
+                                {
+                                    idempotency_key: "h2",
+                                    url: U,
+                                    max_price: "50000",
+                                    purpose: "q",
+                                },
+                            ],
+                        ],
+                    }
+                  : { content: "done" },
+        { mcp: x402Mcp },
+    );
+    ok(
+        httpCalls.length === 1 &&
+            /already paid for or requested/.test(t0.lines) &&
+            t0.r.payments.length === 1 &&
+            t0.r.payments[0].state === "topped_up_not_paid" &&
+            t0.r.payments[0].amount === "10000",
+        "pay_http: a new key for the same URL is stopped; listed as topped up, not paid",
+    );
+
     // 7. Step limit: a model that never stops.
     t = await run(() => ({ calls: [["get_policy", {}]] }), { maxSteps: 4 });
     ok(

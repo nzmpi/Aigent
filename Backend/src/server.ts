@@ -44,6 +44,18 @@ if (config.DATABASE_URL) {
         maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
         usdc: config.USDC_ADDRESS,
         ai,
+        x402:
+            config.USDC_ADDRESS && config.X402_ALLOWED_ORIGINS.length
+                ? {
+                      origins: config.X402_ALLOWED_ORIGINS,
+                      chainId: config.CHAIN_ID,
+                      usdc: config.USDC_ADDRESS.toLowerCase(),
+                      client: getClient(),
+                      waitMs: config.X402_WAIT_MS,
+                      timeoutMs: config.X402_TIMEOUT_MS,
+                      validSeconds: config.X402_VALID_SECONDS,
+                  }
+                : undefined,
     };
     approvals = {
         db,

@@ -53,6 +53,11 @@ const view = (deps: ApprovalDeps, a: Approval) => ({
     ai_verdict: a.p.aiVerdict,
     untrusted_ai_reason: a.p.aiReason,
     untrusted_ai_summary: a.p.aiSummary,
+    // x402 (M7): the payment tops up the agent's hot wallet (recipient), which then pays this server. The URL
+    // is the agent's text: plain text only.
+    x402_pay_to: a.p.x402PayTo,
+    x402_pay_to_allowlisted: a.p.x402PayTo ? a.payToAllowlisted : null,
+    untrusted_x402_url: a.p.x402Url,
     request_id: a.p.requestId,
     created_at: a.p.createdAt,
     expires_at: a.p.approvalExpiresAt,

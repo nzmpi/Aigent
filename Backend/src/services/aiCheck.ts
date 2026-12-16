@@ -169,14 +169,20 @@ export function checkMessages(
         last_payments_oldest_first: history.map((x) => ({
             at: x.createdAt.toISOString().slice(0, 16).replace("T", " "),
             amount: amount(x),
-            recipient: x.recipient,
+            recipient: x.x402PayTo ?? x.recipient,
+            ...(x.x402Url && { untrusted_http_url: x.x402Url.slice(0, 120) }),
             state: x.state,
             untrusted_purpose: x.purpose.slice(0, HISTORY_PURPOSE_MAX),
         })),
         payment_request: {
             at: p.createdAt.toISOString().slice(0, 16).replace("T", " "),
             amount: amount(p),
-            recipient: p.recipient,
+            // x402 (M7): the server's payTo is the real recipient; the agent's hot wallet only passes it on.
+            recipient: p.x402PayTo ?? p.recipient,
+            ...(p.x402Url && {
+                kind: "x402 payment for an HTTP resource",
+                untrusted_http_url: p.x402Url,
+            }),
             recipient_on_owner_allowlist: allowlisted,
             untrusted_purpose: p.purpose,
         },
@@ -186,6 +192,10 @@ export function checkMessages(
         { role: "user" as const, content: JSON.stringify(data) },
     ];
 }
+
+// Every field of the agent's own text: the purpose and, for x402, the URL (its query can carry an injection too).
+export const guardText = (p: Payment) =>
+    [p.purpose, p.x402Url].filter((x) => x?.trim()).join("\n");
 
 /** Guard, then check. Never throws: every failure is `ai_unavailable`. Runs outside any transaction. */
 export async function aiReview(
@@ -198,7 +208,7 @@ export async function aiReview(
 ): Promise<AiResult> {
     const unavailable = { hold: "ai_unavailable" as const };
     const kinds = [
-        ...(ai.guard && p.purpose.trim() ? (["guard"] as const) : []),
+        ...(ai.guard && guardText(p).trim() ? (["guard"] as const) : []),
         ...(ai.check ? (["check"] as const) : []),
     ];
     if (!kinds.length) return { hold: null };
@@ -217,7 +227,7 @@ export async function aiReview(
             let score: number | null;
             try {
                 const r = await ai.guard!.chat({
-                    messages: [{ role: "user", content: p.purpose }],
+                    messages: [{ role: "user", content: guardText(p) }],
                     timeoutMs: TIMEOUT_MS,
                 });
                 score = guardScore(r.content);

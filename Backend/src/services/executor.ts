@@ -2,6 +2,7 @@ import { and, asc, eq, gte, lte, sql } from "drizzle-orm";
 import {
     encodeFunctionData,
     keccak256,
+    parseSignature,
     TransactionNotFoundError,
     type Address,
     type Hex,
@@ -21,8 +22,11 @@ import {
     paymentRequests,
     relayers,
     relayerTxs,
+    x402Refunds,
     type KeyKind,
 } from "../db/schema.js";
+import { USDC_3009_ABI } from "../x402.js";
+import { X402_REFUND } from "./x402Refund.js";
 import { errLog, errText } from "../errors.js";
 import { sweepExpired } from "./approvals.js";
 import type { AiDeps } from "./aiCheck.js";
@@ -385,6 +389,140 @@ export async function submitQueued(
     return n;
 }
 
+// transferWithAuthorization: well under this on MockUSDC.
+const REFUND_GAS = 150_000n;
+
+/**
+ * x402 refunds (M7): sends each due x402_refund job's signed EIP-3009 transfer (hot wallet -> account) from a
+ * relayer. Nonce assigned and tx recorded in the claim transaction, as for payments; tendRelayers resends and
+ * bumps it like any recorded tx. A failed claim is retried with backoff; out of retries the refund simply expires
+ * at its valid_before and the x402 sweep frees its payments.
+ */
+export async function submitRefunds(
+    db: Database,
+    client: PublicClient,
+    o: ExecOpts,
+    log: Log,
+) {
+    const fees = await client.estimateFeesPerGas();
+    for (let n = 0; n < 50; n++) {
+        let jobId: string | undefined;
+        let raw: Hex | null | "empty";
+        try {
+            raw = await db.transaction(async (tx) => {
+                const [job] = await tx
+                    .select()
+                    .from(jobs)
+                    .where(
+                        and(
+                            eq(jobs.type, X402_REFUND),
+                            eq(jobs.status, "pending"),
+                            lte(jobs.runAt, sql`now()`),
+                        ),
+                    )
+                    .orderBy(asc(jobs.runAt))
+                    .limit(1)
+                    .for("update", { skipLocked: true });
+                if (!job) return "empty" as const;
+                jobId = job.id;
+                const done = () =>
+                    tx
+                        .update(jobs)
+                        .set({
+                            status: "done",
+                            attempts: job.attempts + 1,
+                            updatedAt: sql`now()`,
+                        })
+                        .where(eq(jobs.id, job.id));
+                const [r] = await tx
+                    .select({ r: x402Refunds, to: accounts.address })
+                    .from(x402Refunds)
+                    .innerJoin(accounts, eq(accounts.id, x402Refunds.accountId))
+                    .where(
+                        eq(
+                            x402Refunds.id,
+                            (job.payload as { refundId: string }).refundId,
+                        ),
+                    );
+                if (r?.r.status !== "open") {
+                    await done();
+                    return null;
+                }
+                const [rel] = await tx
+                    .select()
+                    .from(relayers)
+                    .orderBy(asc(relayers.updatedAt))
+                    .limit(1)
+                    .for("update", { skipLocked: true });
+                if (!rel) return "empty" as const; // all relayers busy: next pass
+                const {
+                    v,
+                    r: sr,
+                    s: ss,
+                    yParity,
+                } = parseSignature(r.r.signature as Hex);
+                const t = {
+                    to: r.r.token,
+                    data: encodeFunctionData({
+                        abi: USDC_3009_ABI,
+                        functionName: "transferWithAuthorization",
+                        args: [
+                            r.r.hotWallet as Address,
+                            r.to as Address,
+                            BigInt(r.r.amount),
+                            0n,
+                            r.r.validBefore,
+                            r.r.nonce as Hex,
+                            Number(v ?? BigInt(yParity + 27)),
+                            sr,
+                            ss,
+                        ],
+                    }),
+                    gas: REFUND_GAS,
+                    nonce: rel.nextNonce,
+                    maxFeePerGas: fees.maxFeePerGas,
+                    maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+                };
+                const signer = await key(db, rel.address, "relayer", o.pw);
+                const { raw, hash } = await signTx(signer, o.chainId, t);
+                await tx.insert(relayerTxs).values({
+                    relayer: rel.address,
+                    ...t,
+                    maxFeePerGas: t.maxFeePerGas.toString(),
+                    maxPriorityFeePerGas: t.maxPriorityFeePerGas.toString(),
+                    hashes: [hash],
+                    sentAt: new Date(),
+                });
+                await tx
+                    .update(relayers)
+                    .set({
+                        nextNonce: rel.nextNonce + 1n,
+                        updatedAt: sql`now()`,
+                    })
+                    .where(eq(relayers.address, rel.address));
+                await done();
+                return raw;
+            });
+        } catch (e) {
+            log.error(`executor: refund submit failed: ${errLog(e)}`);
+            if (jobId)
+                await db
+                    .update(jobs)
+                    .set({
+                        attempts: sql`${jobs.attempts} + 1`,
+                        status: sql`case when ${jobs.attempts} + 1 >= ${MAX_ATTEMPTS} then 'failed' else 'pending' end`,
+                        runAt: sql`now() + make_interval(secs => least(power(2, ${jobs.attempts} + 1), 300))`,
+                        lastError: errText(e),
+                        updatedAt: sql`now()`,
+                    })
+                    .where(and(eq(jobs.id, jobId), eq(jobs.status, "pending")));
+            continue;
+        }
+        if (raw === "empty") break;
+        if (raw) await broadcast(client, [raw], log);
+    }
+}
+
 // +10% rounded up (at least +1 wei): the replacement minimum of geth-style mempools.
 const bump = (x: bigint) => x + ((x + 9n) / 10n || 1n);
 const max = (a: bigint, b: bigint) => (a > b ? a : b);
@@ -535,6 +673,7 @@ export async function executeOnce(
     await ensureRelayers(db, client);
     await tendRelayers(db, client, o, log);
     await submitQueued(db, client, o, log);
+    await submitRefunds(db, client, o, log);
 }
 
 // Background loop, one pass at a time. More workers = more processes; SKIP LOCKED keeps them apart.

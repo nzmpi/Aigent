@@ -142,6 +142,10 @@ export const postHotWalletTopUp = (
             : undefined,
     );
 
+// Hot-wallet refund (M7): a USDC Transfer from an agent's hot wallet back into an account.
+export const postHotWalletRefund = (tx: Database, m: Move) =>
+    move(tx, "hot_wallet_refund", m, true, "hot_wallet");
+
 // Balance is always a sum of entries, never a stored counter.
 export async function accountBalance(
     tx: Database,
