@@ -250,7 +250,18 @@ export function PaymentCard({
     function actions() {
         if (done)
             return (
-                <Banner tone={done.tone} alert={false}>
+                <Banner
+                    tone={done.tone}
+                    alert={false}
+                    action={
+                        done.tone !== "neutral" &&
+                        done.tone !== "danger" && (
+                            <a className="btn btn-ghost" href="#/payments">
+                                Payments
+                            </a>
+                        )
+                    }
+                >
                     {done.text}
                 </Banner>
             );

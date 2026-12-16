@@ -61,6 +61,20 @@ npm run approval-settings -- hot-wallet <agentId>                               
 npm run approval-settings -- sweep-hot-wallet <agentId>                         # sends leftover x402 top-ups back (see x402)
 ```
 
+## Dashboard API (read-only)
+
+Next to the approvals API, same rules (`Host`, `Origin`, `Sec-Fetch-Site`, no CORS), under `/api`. Pages hold at most 50 rows.
+
+| Call | Result |
+|---|---|
+| `GET /api/agents?limit&offset` | one entry per account (an agent can have several): per token the mirrored caps, plus balance and 24 h spend read from the chain, the session keys that are still set (from the account's events, then `sessionKeyExpiry`), `chain_time` and `window_resets_at`. A failed chain read is `null` |
+| `GET /api/agents/:address/recipients` | the allowlist mirror, `(token, recipient)` pairs |
+| `GET /api/payments?filter=all\|active\|confirmed\|closed&q&limit&offset` | newest first, with `total`. `q` matches agent name, recipient or account address (part of it) and a full tx hash. `tx` is the hash that was mined, and `confirmations` is given for `included` payments |
+
+## Dashboard views
+
+Header links: Approvals, Agents, Payments (`#/approvals`, `#/agents`, `#/payments`). Agents shows each account's balance, spend and caps, and a panel to change the caps per token, the `(token, recipient)` allowlist and to revoke a session key. Each change is one owner transaction from the wallet, built from values the page reads through the wallet (chain, `owner()`, the token's symbol and decimals, the current policy), never from backend text. It says "Saved" only after the contract, read again, has the wanted value. The backend's lists (allowlist, keys) are asked of the chain again before they count as live. Payments lists every payment with its state, filters and search.
+
 ## Approval page
 
 `http://127.0.0.1:5173`. The owner connects a browser wallet, checks a waiting payment and signs it, or rejects it. The wallet's account must be the owner of the agent's account.

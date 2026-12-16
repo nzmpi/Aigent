@@ -62,6 +62,7 @@ if (config.DATABASE_URL) {
         client: getClient(),
         chainId: config.CHAIN_ID,
         usdc: config.USDC_ADDRESS,
+        confirmations: config.CONFIRMATIONS,
     };
 }
 const app = buildApp(mcp, approvals);

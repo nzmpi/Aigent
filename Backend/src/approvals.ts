@@ -30,6 +30,8 @@ export interface ApprovalDeps {
     client: PublicClient;
     chainId: number;
     usdc?: string;
+    // Confirmations a payment needs (D14), for the payment list.
+    confirmations?: number;
 }
 
 const view = (deps: ApprovalDeps, a: Approval) => ({
@@ -105,22 +107,17 @@ const APPROVE = z.strictObject({
     // ERC-1271 owners define their own format, so any bytes; the contract decides.
     signature: z.string().regex(/^0x([0-9a-fA-F]{2})*$/),
 });
-function parse<T>(schema: z.ZodType<T>, v: unknown): T {
+export function parse<T>(schema: z.ZodType<T>, v: unknown): T {
     const r = schema.safeParse(v);
     if (!r.success) throw new AppError(z.prettifyError(r.error));
     return r.data;
 }
 
 /**
- * Dashboard API for pending approvals. No login (D11): approving needs the owner's signature, and the
- * Host/Origin checks keep other websites open in the browser from calling it (as for /mcp), and the
- * Sec-Fetch-Site check refuses pages on other localhost ports too.
- * No CORS headers on purpose: the dashboard reaches it through its own origin (dev-server proxy).
+ * Rules of every dashboard route: errors as JSON, and only the owner's own machine and page may call
+ * (Host/Origin like /mcp, and Sec-Fetch-Site). No CORS headers on purpose.
  */
-export async function registerApprovals(
-    app: FastifyInstance,
-    deps: ApprovalDeps,
-) {
+export function localOnly(app: FastifyInstance) {
     app.setErrorHandler((err: Error & { statusCode?: number }, req, reply) => {
         if (err instanceof AppError)
             return reply
@@ -145,6 +142,19 @@ export async function registerApprovals(
         if (site !== undefined && site !== "same-origin" && site !== "none")
             throw new AppError("Cross-origin call refused", 403, "forbidden");
     });
+}
+
+/**
+ * Dashboard API for pending approvals. No login (D11): approving needs the owner's signature, and the
+ * Host/Origin checks keep other websites open in the browser from calling it (as for /mcp), and the
+ * Sec-Fetch-Site check refuses pages on other localhost ports too.
+ * No CORS headers on purpose: the dashboard reaches it through its own origin (dev-server proxy).
+ */
+export async function registerApprovals(
+    app: FastifyInstance,
+    deps: ApprovalDeps,
+) {
+    localOnly(app);
 
     app.get("/api/approvals", async () => ({
         approvals: (await listApprovals(deps.db)).map((a) => view(deps, a)),

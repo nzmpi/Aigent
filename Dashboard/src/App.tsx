@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import { Agents } from "./Agents.tsx";
+import { Payments } from "./Payments.tsx";
+import { useView, VIEWS } from "./route.ts";
 import type { EIP1193Provider } from "viem";
 import { ApiError, useApproval, useApprovals, type Row } from "./api.ts";
 import { CHAIN } from "./chain.ts";
@@ -6,7 +9,14 @@ import { briefAmount, plain, short } from "./intent.ts";
 import { progress } from "./judge.ts";
 import type { Tx } from "./Allowlist.tsx";
 import { PaymentCard, type Action } from "./PaymentCard.tsx";
-import { Banner, clock, Dot, timeColor, useSecondsLeft } from "./ui.tsx";
+import {
+    Banner,
+    clock,
+    Dot,
+    Message,
+    timeColor,
+    useSecondsLeft,
+} from "./ui.tsx";
 import { usePayment } from "./usePayment.ts";
 import { useWallet } from "./wallet.ts";
 
@@ -53,50 +63,6 @@ function QueueItem({
         </button>
     );
 }
-
-const Message = ({
-    tone,
-    title,
-    retry,
-}: {
-    tone: "ok" | "danger";
-    title: string;
-    retry?: () => void;
-}) => (
-    <section
-        role={tone === "danger" ? "alert" : undefined}
-        className="card flex min-h-55 w-full flex-col items-center justify-center gap-3 p-6 text-center"
-    >
-        <svg
-            width="44"
-            height="44"
-            viewBox="0 0 44 44"
-            fill="none"
-            strokeWidth="3"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            className={tone === "ok" ? "stroke-ok" : "stroke-danger"}
-            aria-hidden="true"
-        >
-            <circle
-                cx="22"
-                cy="22"
-                r="21"
-                stroke="none"
-                className={tone === "ok" ? "fill-ok-bg" : "fill-danger-bg"}
-            />
-            <path
-                d={tone === "ok" ? "M14 23l6 6 10-12" : "M22 13v11M22 30v.5"}
-            />
-        </svg>
-        <h2 className="text-lg font-bold">{title}</h2>
-        {retry && (
-            <button className="btn btn-ghost" onClick={retry}>
-                Retry
-            </button>
-        )}
-    </section>
-);
 
 const Loading = () => (
     <div className="flex flex-wrap items-start gap-5" aria-busy="true">
@@ -167,6 +133,14 @@ function Toast({ id, close }: { id: string; close: () => void }) {
 
 export default function App() {
     const { found, wallet, connect, disconnect } = useWallet();
+    const view = useView();
+    // A new view starts at its title, for the keyboard and screen readers. Not on the first load.
+    const first = useRef(true);
+    useEffect(() => {
+        document.title = `${view[0].toUpperCase() + view.slice(1)} \u00b7 Aigent`;
+        if (first.current) return void (first.current = false);
+        document.getElementById("view-" + view)?.focus();
+    }, [view]);
     const [walletError, setWalletError] = useState(false);
     const list = useApprovals();
     const queue = list.data ?? [];
@@ -267,6 +241,29 @@ export default function App() {
                             Aigent
                         </span>
                     </div>
+                    <nav aria-label="Main" className="flex flex-wrap gap-1">
+                        {VIEWS.map((v) => (
+                            <a
+                                key={v}
+                                href={"#/" + v}
+                                aria-current={v === view ? "page" : undefined}
+                                className={`inline-flex min-h-11 items-center gap-2 rounded-[10px] px-3.5 font-medium capitalize transition duration-160 ease-in-out ${v === view ? "bg-raised text-ink" : "text-muted hover:text-ink"}`}
+                            >
+                                {v}
+                                {v === "approvals" &&
+                                    queue.length > 0 &&
+                                    !list.isError && (
+                                        <span className="rounded-full bg-warn px-2 text-[11px] font-bold text-[#1a1205] tabular-nums">
+                                            {queue.length}
+                                            <span className="sr-only">
+                                                {" "}
+                                                waiting
+                                            </span>
+                                        </span>
+                                    )}
+                            </a>
+                        ))}
+                    </nav>
                     <div className="ml-auto flex flex-wrap items-center gap-2">
                         <span className="chip border border-line bg-card px-3 py-1.5 text-muted">
                             <Dot
@@ -323,87 +320,99 @@ export default function App() {
             </header>
 
             <main className="mx-auto max-w-310 px-4 pt-7 pb-12 sm:px-6">
-                {banner && (
-                    <div className="mb-5">
-                        <Banner tone="warn">{banner}</Banner>
-                    </div>
-                )}
-                <h1 className="mb-5 flex items-center gap-3 text-[28px] font-bold tracking-[-0.02em]">
-                    Approvals
-                    {queue.length > 0 && !list.isError && (
-                        <span className="rounded-full bg-warn px-2.5 py-0.5 text-sm tracking-normal text-[#1a1205] tabular-nums">
-                            {queue.length}
-                            <span className="sr-only"> waiting</span>
-                        </span>
+                {/* Stays mounted when hidden: what the owner started here goes on while another view is open. */}
+                <div hidden={view !== "approvals"}>
+                    {banner && (
+                        <div className="mb-5">
+                            <Banner tone="warn">{banner}</Banner>
+                        </div>
                     )}
-                </h1>
-
-                {list.isPending ? (
-                    <Loading />
-                ) : list.isError ? (
-                    <Message
-                        tone="danger"
-                        title={
-                            (list.error as ApiError).code === "offline"
-                                ? "Backend offline"
-                                : "Backend error"
-                        }
-                        retry={() => void list.refetch()}
-                    />
-                ) : !id ? (
-                    <Message tone="ok" title="All clear" />
-                ) : (
-                    <div className="flex flex-wrap items-start gap-5">
-                        <section
-                            aria-label="Queue"
-                            className="flex min-w-0 flex-[1_1_280px] flex-col gap-2 min-[900px]:max-w-85"
-                        >
-                            {queue.map((r) => (
-                                <QueueItem
-                                    key={r.id}
-                                    r={r}
-                                    current={r.id === id}
-                                    pick={() => pick(r.id)}
-                                />
-                            ))}
-                            {!queue.length && (
-                                <Message tone="ok" title="All clear" />
-                            )}
-                        </section>
-                        {d ? (
-                            <PaymentCard
-                                key={d.id}
-                                d={d}
-                                p={p}
-                                wallet={wallet}
-                                action={actions[d.id] ?? {}}
-                                setAction={act(d.id)}
-                                busy={busy}
-                                once={once}
-                                tx={entry ? txs[entry] : undefined}
-                                setTx={(t) =>
-                                    entry &&
-                                    setTxs((all) => ({ ...all, [entry]: t }))
-                                }
-                                connect={
-                                    found.length === 1
-                                        ? () => join(found[0].provider)
-                                        : undefined
-                                }
-                            />
-                        ) : p.query.isError ? (
-                            <div className="min-w-0 flex-[999_1_520px]">
-                                <Message
-                                    tone="danger"
-                                    title="Can't load this payment"
-                                    retry={() => void p.query.refetch()}
-                                />
-                            </div>
-                        ) : (
-                            <CardLoading />
+                    <h1
+                        id="view-approvals"
+                        tabIndex={-1}
+                        className="mb-5 flex items-center gap-3 text-[28px] font-bold tracking-[-0.02em] outline-none"
+                    >
+                        Approvals
+                        {queue.length > 0 && !list.isError && (
+                            <span className="rounded-full bg-warn px-2.5 py-0.5 text-sm tracking-normal text-[#1a1205] tabular-nums">
+                                {queue.length}
+                                <span className="sr-only"> waiting</span>
+                            </span>
                         )}
-                    </div>
-                )}
+                    </h1>
+
+                    {list.isPending ? (
+                        <Loading />
+                    ) : list.isError ? (
+                        <Message
+                            tone="danger"
+                            title={
+                                (list.error as ApiError).code === "offline"
+                                    ? "Backend offline"
+                                    : "Backend error"
+                            }
+                            retry={() => void list.refetch()}
+                        />
+                    ) : !id ? (
+                        <Message tone="ok" title="All clear" />
+                    ) : (
+                        <div className="flex flex-wrap items-start gap-5">
+                            <section
+                                aria-label="Queue"
+                                className="flex min-w-0 flex-[1_1_280px] flex-col gap-2 min-[900px]:max-w-85"
+                            >
+                                {queue.map((r) => (
+                                    <QueueItem
+                                        key={r.id}
+                                        r={r}
+                                        current={r.id === id}
+                                        pick={() => pick(r.id)}
+                                    />
+                                ))}
+                                {!queue.length && (
+                                    <Message tone="ok" title="All clear" />
+                                )}
+                            </section>
+                            {d ? (
+                                <PaymentCard
+                                    key={d.id}
+                                    d={d}
+                                    p={p}
+                                    wallet={wallet}
+                                    action={actions[d.id] ?? {}}
+                                    setAction={act(d.id)}
+                                    busy={busy}
+                                    once={once}
+                                    tx={entry ? txs[entry] : undefined}
+                                    setTx={(t) =>
+                                        entry &&
+                                        setTxs((all) => ({
+                                            ...all,
+                                            [entry]: t,
+                                        }))
+                                    }
+                                    connect={
+                                        found.length === 1
+                                            ? () => join(found[0].provider)
+                                            : undefined
+                                    }
+                                />
+                            ) : p.query.isError ? (
+                                <div className="min-w-0 flex-[999_1_520px]">
+                                    <Message
+                                        tone="danger"
+                                        title="Can't load this payment"
+                                        retry={() => void p.query.refetch()}
+                                    />
+                                </div>
+                            ) : (
+                                <CardLoading />
+                            )}
+                        </div>
+                    )}
+                </div>
+                {view === "agents" && <Agents wallet={wallet} />}
+                {view === "payments" && <Payments />}
             </main>
 
             {/* Both stay mounted, so screen readers hear every change. */}

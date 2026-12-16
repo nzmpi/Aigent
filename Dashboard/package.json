@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types scripts/intent-check.ts && node --experimental-strip-types scripts/wallet-check.ts && node --experimental-strip-types scripts/page-check.ts",
+    "test": "node --experimental-strip-types scripts/intent-check.ts && node --experimental-strip-types scripts/wallet-check.ts && node --experimental-strip-types scripts/page-check.ts && node --experimental-strip-types scripts/owner-check.ts && node --experimental-strip-types scripts/views-check.ts",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx}\""
   },
   "dependencies": {
