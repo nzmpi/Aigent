@@ -23,14 +23,16 @@ import {
 import { formatAmount, plain, short, uint } from "./intent.ts";
 import { useOwnerTx, type OwnerTx } from "./ownerTx.ts";
 import {
+    bestKey,
     byToken,
+    capHint,
+    fullAddress,
     capText,
     keyState,
     keyWords,
     meter,
     parseCap,
     recipientInput,
-    untilReset,
 } from "./policy.ts";
 import { Banner, Chip, Message, Pager, Spinner } from "./ui.tsx";
 import type { Wallet } from "./wallet.ts";
@@ -52,9 +54,7 @@ const input =
 /** The card's session key chip, from the key with the latest expiry. */
 function KeyChip({ a, now }: { a: AgentAccount; now: bigint }) {
     if (!a.session_keys) return <Chip tone="neutral">Unknown</Chip>;
-    const best = a.session_keys
-        .map((k) => keyState(BigInt(k.expiry), now))
-        .sort((x, y) => Number(y.active) - Number(x.active))[0];
+    const best = bestKey(a.session_keys, now);
     return best ? (
         <Chip tone={best.tone}>
             {best.active && <span className="sr-only">Session key </span>}
@@ -182,7 +182,16 @@ function Status({
         </p>
     );
 }
-function Failed({ tx, scope }: { tx: OwnerTx; scope: (s: string) => boolean }) {
+function Failed({
+    tx,
+    scope,
+    onRetry,
+}: {
+    tx: OwnerTx;
+    scope: (s: string) => boolean;
+    // The policy form retries with what is typed now, not with what the failed try had.
+    onRetry?: () => void;
+}) {
     const s = tx.step;
     if (!s || !scope(s.scope) || (s.step !== "failed" && s.step !== "unknown"))
         return null;
@@ -190,7 +199,10 @@ function Failed({ tx, scope }: { tx: OwnerTx; scope: (s: string) => boolean }) {
         <Banner
             tone="danger"
             action={
-                <button className="btn btn-ghost my-1" onClick={tx.retry}>
+                <button
+                    className="btn btn-ghost my-1"
+                    onClick={onRetry ?? tx.retry}
+                >
                     Retry
                 </button>
             }
@@ -204,7 +216,7 @@ function Failed({ tx, scope }: { tx: OwnerTx; scope: (s: string) => boolean }) {
     );
 }
 
-function Token({
+export function Token({
     a,
     t,
     wallet,
@@ -258,7 +270,7 @@ function Token({
         !!cur &&
         (wantPer !== cur.maxPerPayment || wantWin !== cur.maxPerWindow);
     const valid = wantPer !== null && wantWin !== null;
-    const scopeP = "policy:" + token;
+    const scopeP = `policy:${account}:${token}`;
     const mine = (s: string) => s === scopeP;
 
     const save = () => {
@@ -322,11 +334,12 @@ function Token({
     const [text, setText] = useState("");
     const [bad, setBad] = useState("");
     const box = useRef<HTMLInputElement>(null);
-    const scopeA = (s: string) => s.startsWith(`allow:${token}:`);
+    const prefixA = `allow:${account}:${token}:`;
+    const scopeA = (s: string) => s.startsWith(prefixA);
     const flip = (recipient: Address, allowed: boolean) => {
         if (!wallet || tx.busy || !ready) return;
         void tx.run(
-            `allow:${token}:${recipient}`,
+            prefixA + recipient,
             () =>
                 setRecipientOf(
                     wallet.provider,
@@ -361,7 +374,7 @@ function Token({
     useEffect(() => {
         const s = tx.step;
         if (s?.step !== "saved" || !scopeA(s.scope)) return;
-        const r = s.scope.slice(`allow:${token}:`.length);
+        const r = s.scope.slice(prefixA.length);
         if (s.text?.startsWith("Added")) {
             remember(`${token}:${r}`);
             setText("");
@@ -373,20 +386,19 @@ function Token({
     const base = plain(t.symbol ?? "units");
     return (
         <section
-            aria-label={`${base} ${token === zeroAddress ? "" : short(token)}`}
+            aria-label={`${base} ${token === zeroAddress ? "" : fullAddress(token)}`}
             className="flex flex-col gap-3"
         >
             <h3 className="flex flex-wrap items-center gap-x-2 text-sm font-bold">
                 {unit(t)}
                 {token !== zeroAddress && (
-                    <span
-                        className="font-mono text-xs font-normal text-muted"
-                        title={token}
-                    >
-                        {short(token)}
+                    <span className="font-mono text-xs font-normal wrap-anywhere text-muted">
+                        {fullAddress(token)}
                     </span>
                 )}
-                {!t.allowed && <Chip tone="neutral">Not allowed</Chip>}
+                {(c ? !c.caps.allowed : !t.allowed) && (
+                    <Chip tone="neutral">Not allowed</Chip>
+                )}
             </h3>
             {!known ? (
                 <p className="text-[13px] text-muted">
@@ -436,13 +448,7 @@ function Token({
                         id={`${scopeP}-hint`}
                         className="mt-2 text-xs text-muted tabular-nums"
                     >
-                        {!valid
-                            ? `Digits and a dot, up to ${decimals} decimals.`
-                            : wantPer === 0n && wantWin === 0n
-                              ? "Both 0: every payment needs approval."
-                              : resetIn !== null
-                                ? `Resets in ${untilReset(resetIn)}`
-                                : ""}
+                        {capHint(wantPer, wantWin, decimals, resetIn)}
                     </p>
                     <div className="mt-3 flex flex-col gap-2">
                         <button
@@ -459,7 +465,7 @@ function Token({
                             Save in wallet
                         </button>
                         <Status tx={tx} scope={mine} />
-                        <Failed tx={tx} scope={mine} />
+                        <Failed tx={tx} scope={mine} onRetry={save} />
                     </div>
                 </div>
             )}
@@ -578,12 +584,13 @@ function Keys({
             expiry: live[i].data ?? BigInt(k.expiry),
         }))
         .filter((k) => k.expiry > 0n);
-    const scope = (s: string) => s.startsWith("revoke:");
+    const prefixK = `revoke:${account}:`;
+    const scope = (s: string) => s.startsWith(prefixK);
     const revoke = (key: string) => {
         setAsking(undefined);
         if (!wallet) return;
         void tx.run(
-            "revoke:" + key,
+            prefixK + key,
             async () => {
                 if (
                     (await readKeyExpiry(
@@ -698,15 +705,16 @@ function Keys({
 function Panel({
     a,
     wallet,
+    tx,
     now,
     resetIn,
 }: {
     a: AgentAccount;
     wallet?: Wallet;
+    tx: OwnerTx;
     now: bigint;
     resetIn: number | null;
 }) {
-    const tx = useOwnerTx(wallet);
     const rightChain = !!wallet && wallet.chainId === CHAIN.id;
     const owns = useQuery({
         queryKey: ["owns", a.address, wallet?.address],
@@ -782,10 +790,18 @@ function Panel({
     );
 }
 
-export function Agents({ wallet }: { wallet?: Wallet }) {
+export function Agents({
+    wallet,
+    active,
+}: {
+    wallet?: Wallet;
+    active: boolean; // this view is the one shown: only then does it ask the backend
+}) {
+    // Here, not in the panel: it must outlive a switch of card, and the page keeps this view mounted.
+    const tx = useOwnerTx(wallet);
     const [page, setPage] = useState(0);
     const [picked, setPicked] = useState<string>();
-    const list = useAgents(page);
+    const list = useAgents(page, active);
     const d = list.data;
     const sel = d?.accounts.find((a) => a.id === picked) ?? d?.accounts[0];
     // The chain's clock, kept running between answers.
@@ -882,6 +898,7 @@ export function Agents({ wallet }: { wallet?: Wallet }) {
                                 key={sel.id}
                                 a={sel}
                                 wallet={wallet}
+                                tx={tx}
                                 now={now}
                                 resetIn={resetIn}
                             />

@@ -126,3 +126,35 @@ export const time = (iso: string, now = new Date()) => {
         ? hms
         : `${d.toLocaleString("en", { month: "short", day: "numeric" })} ${hms.slice(0, 5)}`;
 };
+
+/** The key with the latest expiry, an active one before an expired one. Null when there is none. */
+export function bestKey(keys: { expiry: string }[], now: bigint) {
+    return keys
+        .map((k) => ({
+            e: BigInt(k.expiry),
+            ...keyState(BigInt(k.expiry), now),
+        }))
+        .sort(
+            (x, y) =>
+                Number(y.active) - Number(x.active) ||
+                (y.e > x.e ? 1 : y.e < x.e ? -1 : 0),
+        )[0];
+}
+
+/** The line under the cap inputs. A cap of 0 sends every payment to approval, so either one warns. */
+export function capHint(
+    wantPer: bigint | null,
+    wantWin: bigint | null,
+    decimals: number,
+    resetIn: number | null,
+) {
+    if (wantPer === null || wantWin === null)
+        return `Digits and a dot, up to ${decimals} decimals.`;
+    if (wantPer === 0n || wantWin === 0n)
+        return "A cap of 0: every payment needs approval.";
+    return resetIn !== null ? `Resets in ${untilReset(resetIn)}` : "";
+}
+
+/** The whole address, checksummed, for the owner to compare. Text that is no address stays as it is. */
+export const fullAddress = (a: string) =>
+    isAddress(a, { strict: false }) ? getAddress(a) : a;

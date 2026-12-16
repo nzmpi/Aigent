@@ -411,7 +411,10 @@ export default function App() {
                         </div>
                     )}
                 </div>
-                {view === "agents" && <Agents wallet={wallet} />}
+                {/* Stays mounted: a change sent from here goes on, and its lock holds, while another view is open. */}
+                <div hidden={view !== "agents"}>
+                    <Agents wallet={wallet} active={view === "agents"} />
+                </div>
                 {view === "payments" && <Payments />}
             </main>
 

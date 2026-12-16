@@ -16,6 +16,7 @@ import {
     type Hex,
     type PublicClient,
 } from "viem";
+import { sql } from "drizzle-orm";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { foundry } from "viem/chains";
 import { buildApp } from "../src/app.js";
@@ -55,9 +56,22 @@ for (let i = 0; ; i++) {
 
 const { db, drop } = await freshDb();
 let usdc: Address = zeroAddress;
+// A node that fails the session key reads on demand.
+const flaky = { fail: false };
+const client = new Proxy(pub, {
+    get(t, p) {
+        if (p === "readContract")
+            return (a: { functionName: string }) =>
+                flaky.fail && a.functionName === "sessionKeyExpiry"
+                    ? Promise.reject(new Error("rpc down"))
+                    : t.readContract(a as never);
+        const v = (t as any)[p];
+        return typeof v === "function" ? v.bind(t) : v;
+    },
+});
 const app = buildApp(undefined, {
     db,
-    client: pub,
+    client,
     chainId: foundry.id,
     get usdc() {
         return usdc;
@@ -193,6 +207,16 @@ try {
         ag.body.window_resets_at === String((t / 86400n + 1n) * 86400n),
         "window resets at the next 24 h boundary of block time",
     );
+    flaky.fail = true;
+    const down = (await get("/api/agents")).body.accounts;
+    ok(
+        down.find((x: any) => x.address === A.address.toLowerCase())
+            .session_keys === null &&
+            down.find((x: any) => x.address === B.address.toLowerCase())
+                .session_keys.length === 0,
+        "a failed key read: that account's keys are null, never a partial list",
+    );
+    flaky.fail = false;
     const page = await get("/api/agents?limit=1&offset=1");
     ok(
         page.body.accounts.length === 1 &&
@@ -405,6 +429,11 @@ try {
         (await get("/api/payments?q=" + "a".repeat(101))).status === 400,
         "search: too long 400",
     );
+
+    const idx = await db.execute(
+        sql`select 1 from pg_indexes where indexname = 'payment_requests_created_idx'`,
+    );
+    ok(idx.rows.length === 1, "index for the newest-first payment list");
 
     // 3. Same rules as the approvals API.
     for (const url of [

@@ -162,7 +162,7 @@ const query = (o: Record<string, string | number>) =>
         Object.entries(o).map(([k, v]) => [k, String(v)]),
     ).toString();
 
-export const useAgents = (page: number) =>
+export const useAgents = (page: number, active = true) =>
     useQuery({
         queryKey: ["agents", page],
         queryFn: () =>
@@ -170,6 +170,7 @@ export const useAgents = (page: number) =>
                 "/api/agents?" +
                     query({ limit: AGENTS_PAGE, offset: page * AGENTS_PAGE }),
             ),
+        enabled: active,
         refetchInterval: 5_000,
         placeholderData: keepPreviousData,
     });

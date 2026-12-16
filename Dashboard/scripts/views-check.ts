@@ -5,7 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import type { AgentAccount, PaymentRow } from "../src/api.ts";
 import {
+    bestKey,
+    capHint,
     capText,
+    fullAddress,
     keyState,
     meter,
     note,
@@ -195,6 +198,33 @@ ok(
     "route: three views, anything else is the approvals",
 );
 
+// The chip follows the key that lasts longest, whatever the order.
+{
+    const soon = { expiry: String(NOW + 300n) };
+    const late = { expiry: String(NOW + 30n * 86400n) };
+    const gone = { expiry: String(NOW - 5n) };
+    ok(
+        bestKey([soon, late], NOW)!.text === "30d" &&
+            bestKey([late, soon], NOW)!.text === "30d",
+        "key chip: the latest expiry, in either order",
+    );
+    ok(
+        bestKey([gone, soon], NOW)!.text === "5m" &&
+            !bestKey([gone], NOW)!.active &&
+            bestKey([], NOW) === undefined,
+        "key chip: an active key before an expired one, none for none",
+    );
+}
+// A cap of 0 sends every payment to approval: either one warns.
+ok(
+    capHint(0n, 100n, 6, 60).includes("0") &&
+        capHint(100n, 0n, 6, 60).startsWith("A cap of 0") &&
+        capHint(0n, 0n, 6, 60).startsWith("A cap of 0") &&
+        capHint(100n, 100n, 6, 3600) === "Resets in 1h 00m" &&
+        capHint(null, 1n, 6, 60).startsWith("Digits"),
+    "cap hint: 0 in either cap warns",
+);
+
 // Agent and chain text stays text.
 const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false },
@@ -233,6 +263,12 @@ try {
             },
         ],
     };
+    const { Token } = (await load(
+        "Agents.tsx",
+    )) as typeof import("../src/Agents.tsx");
+    const { OwnerTxMachine } = (await load(
+        "ownerTx.ts",
+    )) as typeof import("../src/ownerTx.ts");
     const qc = new QueryClient();
     const html = renderToStaticMarkup(
         h(
@@ -335,6 +371,130 @@ try {
         unknown.includes("weird") && unknown.includes("1,250,000,000 units"),
         "row: unknown state and token shown as they are",
     );
+
+    // A token that copies USDC's symbol and decimals and the first 6 and last 4 characters of its address must show
+    // as another address: the whole one is on the screen, and "Not allowed" is the chain's word.
+    const REAL = "0x" + "b2".repeat(20);
+    const FAKE = REAL.slice(0, 10) + "c9".repeat(13) + REAL.slice(-4);
+    const stub = {
+        step: undefined,
+        busy: false,
+        run: async () => {},
+        retry() {},
+        recheck() {},
+    };
+    const tokenHtml = (
+        token: string,
+        caps?: { allowed: boolean },
+        mirror = true,
+    ) => {
+        const q = new QueryClient();
+        if (caps)
+            q.setQueryData(["policy", acct.address, token, undefined], {
+                owner: "0x",
+                symbol: "USDC",
+                decimals: 6,
+                caps: { ...caps, maxPerPayment: 1n, maxPerWindow: 1n },
+            });
+        return renderToStaticMarkup(
+            h(
+                QueryClientProvider,
+                { client: q },
+                h(Token, {
+                    a: acct,
+                    t: { ...acct.tokens[0], token, allowed: mirror },
+                    owner: false,
+                    tx: stub as never,
+                    recipients: [],
+                    added: new Set<string>(),
+                    remember() {},
+                    resetIn: null,
+                }),
+            ),
+        );
+    };
+    const [real, fake] = [tokenHtml(REAL), tokenHtml(FAKE)];
+    const full = (a: string) => fullAddress(a);
+    ok(
+        REAL.slice(0, 6) === FAKE.slice(0, 6) &&
+            REAL.slice(-4) === FAKE.slice(-4) &&
+            real.includes(`>${full(REAL)}<`) &&
+            fake.includes(`>${full(FAKE)}<`) &&
+            !fake.includes(full(REAL)) &&
+            fake.includes(`aria-label="USDC ${full(FAKE)}"`),
+        "token: the whole address shows, so a look-alike with the same symbol, decimals and ends is a different one",
+    );
+    ok(
+        fullAddress(REAL) !== REAL &&
+            fullAddress("not an address") === "not an address",
+        "token: checksummed; text that is no address is shown as it is",
+    );
+    ok(
+        !tokenHtml(REAL, { allowed: true }).includes("Not allowed") &&
+            tokenHtml(REAL, { allowed: false }).includes("Not allowed") &&
+            !tokenHtml(REAL, { allowed: true }, false).includes(
+                "Not allowed",
+            ) &&
+            tokenHtml(REAL, undefined, false).includes("Not allowed"),
+        "token: 'Not allowed' is the chain's answer, the backend's only while there is none",
+    );
+
+    // One owner transaction at a time, and its step stays until the next one starts.
+    {
+        const m = new OwnerTxMachine();
+        const w = { provider: {}, address: "0x", chainId: 31337 } as never;
+        let sends = 0;
+        let fail!: (e: unknown) => void;
+        const first = m.run(
+            w,
+            "policy:A:T",
+            () => new Promise((_, rej) => (sends++, (fail = rej))),
+            async () => true,
+            "Saved",
+        );
+        ok(m.step?.step === "wallet" && m.busy, "tx: waiting for the wallet");
+        await m.run(
+            w,
+            "policy:B:T",
+            async () => (sends++, "0x"),
+            async () => true,
+            "Saved",
+        );
+        await m.run(
+            w,
+            "revoke:A:K",
+            async () => (sends++, "0x"),
+            async () => true,
+            "Revoked",
+        );
+        ok(
+            sends === 1 && m.step?.scope === "policy:A:T",
+            "tx: a second send, from any card, is refused while one is open",
+        );
+        fail(Object.assign(new Error("no"), { code: 4001 }));
+        await first;
+        ok(
+            m.step?.step === "failed" &&
+                m.step.scope === "policy:A:T" &&
+                !m.busy,
+            "tx: the step stays after the wallet refuses",
+        );
+        let again = 0;
+        const seen: string[] = [];
+        m.subscribe(() => seen.push(m.step!.step));
+        m.run(
+            w,
+            "policy:B:T",
+            async () => (again++, Promise.reject(new Error("x"))),
+            async () => true,
+            "Saved",
+        );
+        await new Promise((r) => setTimeout(r, 10));
+        ok(
+            again === 1 && seen[0] === "wallet",
+            "tx: free again after it ended, and listeners hear each step",
+        );
+    }
 } finally {
     await vite.close();
 }

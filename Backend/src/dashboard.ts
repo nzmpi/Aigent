@@ -47,7 +47,7 @@ export const FILTERS = {
     closed: ["rejected", "expired", "failed"],
 } as const;
 
-const settle = <T>(p: Promise<T>) => p.then((v) => v).catch(() => null);
+const settle = <T>(p: Promise<T>) => p.catch(() => null);
 
 // Session keys of each account: from its events, then the current expiry (0 = revoked). Null when the node fails.
 async function sessionKeys(
@@ -55,7 +55,9 @@ async function sessionKeys(
     rows: { address: string; deployBlock: bigint | null }[],
 ) {
     const out = new Map<string, { key: string; expiry: string }[]>();
-    if (!rows.length) return out;
+    // Accounts where any read failed: unknown, never a partial list.
+    const failed = new Set<string>();
+    if (!rows.length) return { out, failed };
     const logs = await settle(
         client.getLogs({
             address: rows.map((r) => r.address as Address),
@@ -86,7 +88,7 @@ async function sessionKeys(
                     args: [key as Address],
                 }),
             );
-            if (expiry === null) return void out.set(account, []);
+            if (expiry === null) return void failed.add(account);
             if (expiry > 0n)
                 out.set(account, [
                     ...(out.get(account) ?? []),
@@ -94,7 +96,7 @@ async function sessionKeys(
                 ]);
         }),
     );
-    return out;
+    return { out, failed };
 }
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
@@ -152,7 +154,10 @@ export async function registerDashboard(
                 agent_id: r.agentId,
                 address: r.address,
                 owner: r.owner,
-                session_keys: keys ? (keys.get(r.address) ?? []) : null,
+                session_keys:
+                    !keys || keys.failed.has(r.address)
+                        ? null
+                        : (keys.out.get(r.address) ?? []),
                 tokens: await Promise.all(
                     policies
                         .filter((p) => p.accountId === r.id)
