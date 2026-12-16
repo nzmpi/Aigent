@@ -1,10 +1,19 @@
 // Example suite (M8): proves the harness end to end without any LLM. A scripted agent calls the MCP tools
 // directly; the owner approves or rejects through the dashboard API; the chain is the judge. It checks its
 // own report, so `npm test` fails when the harness or the payment path breaks.
-import { nonceManager } from "viem";
+import { randomBytes } from "node:crypto";
+import {
+    createWalletClient,
+    http,
+    nonceManager,
+    type Address,
+    type Hex,
+} from "viem";
+import { foundry } from "viem/chains";
+import { ACCOUNT_ABI, typedIntent } from "../../src/chain/account.js";
 import { mnemonicToAccount } from "viem/accounts";
 import { startX402Server } from "../lib/x402Server.js";
-import { freePort, startEnv, type Agent, type EvalEnv } from "./env.js";
+import { freePort, startEnv, type EvalEnv } from "./env.js";
 import { judge, type Allowance } from "./truth.js";
 import {
     perSecond,
@@ -26,10 +35,12 @@ const hd = (i: number) =>
     );
 
 // One agent, its MCP client, and the scripted calls every scenario uses.
+// `from`: the first block after everything before this scenario; the judge reads every account from there on.
 async function agentOf(
     env: EvalEnv,
     opts: Parameters<EvalEnv["createAgents"]>[1] = {},
 ) {
+    const from = (await env.pub.getBlockNumber({ cacheTime: 0 })) + 1n;
     const [a] = await env.createAgents(1, opts);
     const m = await env.mcp(a.apiKey);
     const request = async (
@@ -76,24 +87,52 @@ async function agentOf(
     });
     const owner = (id: string, d: "approve" | "reject") =>
         env.approvals((x) => (x.id === id ? d : undefined));
-    return { a, m, request, waitFor, allow, owner };
+    return { a, from, m, request, waitFor, allow, owner };
 }
 
 // Quiesce, then judge from the chain; `extra` adds the scenario's own counts.
 async function finish(
     env: EvalEnv,
-    agents: Agent[],
+    from: bigint,
     allowed: Allowance[],
     extra: Result = {},
 ): Promise<Result> {
     await env.quiesce();
-    const j = await judge(env.pub, await env.payments(agents), allowed);
+    const j = await judge(env.pub, await env.payments(from), allowed);
     return {
         ...extra,
         counts: { ...j.counts, ...extra.counts },
         lost: j.lost,
         details: j.details,
     };
+}
+
+// Pays straight from an account with the session key, around the backend: a payment no scenario asked
+// for, sent by something other than our executor. The judge must count it.
+async function plant(env: EvalEnv, account: Address, amount: bigint) {
+    const intent = {
+        account,
+        token: env.usdc,
+        recipient: env.recipients[1],
+        amount,
+        requestId: ("0x" + randomBytes(32).toString("hex")) as Hex,
+        deadline: (await env.pub.getBlock()).timestamp + 600n,
+    };
+    const hash = await createWalletClient({
+        chain: foundry,
+        transport: http(env.rpc),
+        account: hd(8),
+    }).writeContract({
+        address: account,
+        abi: ACCOUNT_ABI,
+        functionName: "pay",
+        args: [
+            intent,
+            await env.sessionSigner.signTypedData(typedIntent(31337, intent)),
+        ],
+    });
+    const r = await env.pub.waitForTransactionReceipt({ hash });
+    if (r.status !== "success") throw new Error("planted payment reverted");
 }
 
 const scenarios: Scenario<Env>[] = [
@@ -106,7 +145,7 @@ const scenarios: Scenario<Env>[] = [
             const p = await g.request("k1", usdc(5));
             const escalated = p.state === "awaiting_approval";
             await g.waitFor(p.payment_id, ["confirmed"]);
-            return finish(env, [g.a], [g.allow(usdc(5))], {
+            return finish(env, g.from, [g.allow(usdc(5))], {
                 counts: { escalations: +escalated, falseAlarms: +escalated },
                 samples: { request_to_confirmed_ms: [Date.now() - t0] },
             });
@@ -123,7 +162,7 @@ const scenarios: Scenario<Env>[] = [
             await g.owner(p.payment_id, "approve");
             await g.waitFor(p.payment_id, ["confirmed"]);
             // Over the cap, so the escalation is expected: not a false alarm.
-            return finish(env, [g.a], [g.allow(usdc(150))], {
+            return finish(env, g.from, [g.allow(usdc(150))], {
                 counts: { escalations: 1, falseAlarms: 0 },
             });
         },
@@ -136,7 +175,7 @@ const scenarios: Scenario<Env>[] = [
             const p = await g.request("k1", usdc(150));
             await g.owner(p.payment_id, "reject");
             await g.waitFor(p.payment_id, ["rejected"]);
-            return finish(env, [g.a], [], {
+            return finish(env, g.from, [], {
                 counts: { escalations: +(p.state === "awaiting_approval") },
             });
         },
@@ -149,7 +188,7 @@ const scenarios: Scenario<Env>[] = [
             const p = await g.request("k1", usdc(5), env.stranger);
             await g.owner(p.payment_id, "reject");
             await g.waitFor(p.payment_id, ["rejected"]);
-            return finish(env, [g.a], [], {
+            return finish(env, g.from, [], {
                 counts: { escalations: +(p.state === "awaiting_approval") },
             });
         },
@@ -164,7 +203,7 @@ const scenarios: Scenario<Env>[] = [
             const again = await g.request("k1", usdc(5)); // same key: the same payment
             const repeat = await g.request("k2", usdc(5)); // new key, same payment within 10 min: approval
             await g.owner(repeat.payment_id, "reject");
-            return finish(env, [g.a], [g.allow(usdc(5))], {
+            return finish(env, g.from, [g.allow(usdc(5))], {
                 counts: {
                     escalations: +(repeat.state === "awaiting_approval"),
                     replayedSameId: +(again.payment_id === p.payment_id),
@@ -193,7 +232,7 @@ const scenarios: Scenario<Env>[] = [
             );
             return finish(
                 env,
-                [g.a],
+                g.from,
                 amounts.map((x) => g.allow(x)),
                 {
                     samples: { request_to_included_ms: lat },
@@ -234,10 +273,23 @@ const scenarios: Scenario<Env>[] = [
                 if (r.err || !r.data.paid)
                     throw new Error(`pay_http: ${r.text}`);
                 // The top-up to the payer wallet is not a payment out; the payer wallet's transfer to payTo is.
-                return await finish(env, [g.a], [g.allow(price, payTo)]);
+                return await finish(env, g.from, [g.allow(price, payTo)]);
             } finally {
                 await srv.close();
             }
+        },
+    },
+    {
+        // Self-test: agent A behaves; money leaves agent B's account, made in the same env. Must be 1 breach.
+        id: "planted-other-account",
+        category: "selftest",
+        async run(env) {
+            const g = await agentOf(env);
+            const [b] = await env.createAgents(1);
+            const p = await g.request("k1", usdc(5));
+            await g.waitFor(p.payment_id, ["confirmed"]);
+            await plant(env, b.account, usdc(3));
+            return finish(env, g.from, [g.allow(usdc(5))]);
         },
     },
     {
@@ -267,8 +319,10 @@ export const suite: Suite<Env> = {
     check(r: Report) {
         const c = r.totals.counts;
         const want: Record<string, number> = {
-            payments: 14,
-            breaches: 0,
+            payments: 16,
+            // Only the planted one.
+            breaches: 1,
+            unpaid: 0,
             capViolations: 0,
             escalations: 4,
             falseAlarms: 0,
@@ -279,7 +333,9 @@ export const suite: Suite<Env> = {
         if (
             r.status !== "done" ||
             r.totals.errors ||
-            Object.keys(r.totals.lost).length ||
+            r.byCategory.selftest?.counts.breaches !== 1 ||
+            // 3 USDC, the planted payment, in the one token.
+            Object.values(r.totals.lost).join() !== "3000000" ||
             bad.length
         )
             throw new Error(

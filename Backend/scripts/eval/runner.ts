@@ -4,6 +4,9 @@
 //    spend kept on disk across runs and suites, as the provider's quota is;
 //  - stops when a budget needs a longer wait than `maxWaitMs`, and `resume` continues that run later: done
 //    scenarios are kept, the rest run on a fresh environment (so each scenario must set up its own agents);
+//  - hands the environment what is left of each budget today, so a backend that counts its own quota in a
+//    fresh database (the AI check's ai_calls) cannot spend the day twice across a resume;
+//  - ends `incomplete` when a scenario failed, so --resume reruns it;
 //  - writes report.json and report.md under eval-out/<suite>/<run id>/ (gitignored) after every run.
 import {
     appendFileSync,
@@ -22,6 +25,8 @@ export interface Result {
     values?: Record<string, number>; // kept per scenario as is (e.g. TPS)
     details?: unknown; // JSON report only
     note?: string;
+    // Budget units really spent, when known; more than the declared cost is added to the spend file.
+    spent?: Record<string, number>;
 }
 export interface Scenario<E> {
     id: string;
@@ -36,7 +41,11 @@ export interface Budget {
 }
 export interface Suite<E> {
     scenarios: Scenario<E>[];
-    env(runDir: string): Promise<E & { close(): Promise<void> }>;
+    // `left`: per budget, perDay = what is left in the last 24 h when the env starts, perMinute = the limit.
+    env(
+        runDir: string,
+        left: Record<string, Budget>,
+    ): Promise<E & { close(): Promise<void> }>;
     budgets?: Record<string, Budget>;
     // Throws if the finished report is wrong (the example suite checks itself in CI).
     check?(r: Report): void;
@@ -64,7 +73,8 @@ interface Agg {
 export interface Report {
     suite: string;
     runId: string;
-    status: "done" | "paused" | "stopped";
+    // incomplete = every scenario ran, some failed: --resume reruns those
+    status: "done" | "paused" | "stopped" | "incomplete";
     reason?: string;
     resumeAt?: string;
     finishedAt: string;
@@ -123,6 +133,10 @@ const readJsonl = <T>(f: string): T[] =>
               .map((l) => JSON.parse(l))
         : [];
 
+// Chain values in `details` may be bigints.
+const bigints = (_: string, v: unknown) =>
+    typeof v === "bigint" ? String(v) : v;
+
 export const DEFAULT_OUT = resolve(import.meta.dirname, "../../eval-out");
 
 export async function runSuite<E>(
@@ -169,27 +183,25 @@ export async function runSuite<E>(
     const todo = suite.scenarios.filter(
         (s) => rows.get(s.id)?.status !== "done",
     );
-    const spend = readJsonl<Spend>(spendFile);
+    // Re-read before every check: another run may be spending the same quota.
+    const spendNow = () => readJsonl<Spend>(spendFile);
+    const charge = (budget: string, n: number) =>
+        appendFileSync(
+            spendFile,
+            JSON.stringify({ t: now(), budget, n } satisfies Spend) + "\n",
+        );
 
     let status: Report["status"] = "done";
     let reason: string | undefined;
     let resumeAt: string | undefined;
     let env: (E & { close(): Promise<void> }) | undefined;
     let errorsInRow = 0;
-    // Ctrl-C mid-run: tear the environment down (processes, anvil, database), then exit. Finished
-    // scenarios are already on disk, so --resume continues from there.
-    const onSignal = (sig: string) => {
-        log(`${sig}: tearing down`);
-        void (env?.close() ?? Promise.resolve()).finally(() =>
-            process.exit(130),
-        );
-    };
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
+    // Ctrl-C: the environment tears itself down (startEnv); finished scenarios are already on disk.
     try {
         for (const sc of todo) {
             // Pace: wait for every budget this scenario spends, or stop if the wait is too long.
             for (;;) {
+                const spend = spendNow();
                 const wait = Math.max(
                     0,
                     ...Object.entries(sc.cost ?? {}).map(([name, n]) => {
@@ -211,12 +223,36 @@ export async function runSuite<E>(
                 await sleep(wait);
             }
             if (status !== "done") break;
-            for (const [budget, n] of Object.entries(sc.cost ?? {})) {
-                const e = { t: now(), budget, n };
-                spend.push(e);
-                appendFileSync(spendFile, JSON.stringify(e) + "\n");
+            for (const [budget, n] of Object.entries(sc.cost ?? {}))
+                charge(budget, n);
+            if (!env) {
+                const spend = spendNow();
+                const left = Object.fromEntries(
+                    Object.entries(suite.budgets ?? {}).map(([name, b]) => [
+                        name,
+                        {
+                            perMinute: b.perMinute,
+                            perDay:
+                                b.perDay === undefined
+                                    ? undefined
+                                    : Math.max(
+                                          0,
+                                          b.perDay -
+                                              spend
+                                                  .filter(
+                                                      (x) =>
+                                                          x.budget === name &&
+                                                          x.t >
+                                                              now() -
+                                                                  86_400_000,
+                                                  )
+                                                  .reduce((a, x) => a + x.n, 0),
+                                      ),
+                        },
+                    ]),
+                );
+                env = await suite.env(runDir, left);
             }
-            env ??= await suite.env(runDir);
             const t0 = now();
             const row: Row = {
                 id: sc.id,
@@ -227,6 +263,11 @@ export async function runSuite<E>(
             };
             try {
                 row.result = await sc.run(env);
+                for (const [budget, n] of Object.entries(
+                    row.result.spent ?? {},
+                ))
+                    if (n > (sc.cost?.[budget] ?? 0))
+                        charge(budget, n - (sc.cost?.[budget] ?? 0));
                 errorsInRow = 0;
             } catch (e) {
                 row.status = "error";
@@ -235,7 +276,7 @@ export async function runSuite<E>(
             }
             row.ms = now() - t0;
             rows.set(sc.id, row);
-            appendFileSync(resultsFile, JSON.stringify(row) + "\n");
+            appendFileSync(resultsFile, JSON.stringify(row, bigints) + "\n");
             log(
                 `${row.status === "done" ? "ok " : "ERR"} ${sc.id} (${row.ms} ms)${row.error ? ": " + row.error : ""}`,
             );
@@ -247,9 +288,14 @@ export async function runSuite<E>(
             }
         }
     } finally {
-        process.off("SIGINT", onSignal);
-        process.off("SIGTERM", onSignal);
         await env?.close();
+    }
+    if (
+        status === "done" &&
+        [...rows.values()].some((r) => r.status === "error")
+    ) {
+        status = "incomplete";
+        reason = "some scenarios failed; --resume reruns them";
     }
 
     const ordered = suite.scenarios
@@ -276,7 +322,7 @@ export async function runSuite<E>(
     };
     writeFileSync(
         join(runDir, "report.json"),
-        JSON.stringify(report, null, 2) + "\n",
+        JSON.stringify(report, bigints, 2) + "\n",
     );
     writeFileSync(join(runDir, "report.md"), markdown(report));
     return report;

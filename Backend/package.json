@@ -18,10 +18,7 @@
     "demo-agent": "tsx --env-file-if-exists=.env --env-file=.demo.env scripts/demo-agent.ts",
     "x402-server": "tsx --env-file-if-exists=.env --env-file=.demo.env scripts/x402-server.ts",
     "db:migrate": "tsx --env-file-if-exists=.env src/migrate.ts",
-    "eval:example": "tsx --env-file-if-exists=.env scripts/eval/main.ts example",
-    "eval:attack": "tsx --env-file-if-exists=.env scripts/eval/main.ts attack",
-    "eval:load": "tsx --env-file-if-exists=.env scripts/eval/main.ts load",
-    "eval:chaos": "tsx --env-file-if-exists=.env scripts/eval/main.ts chaos"
+    "eval:example": "tsx --env-file-if-exists=.env scripts/eval/main.ts example"
   },
   "license": "ISC",
   "dependencies": {

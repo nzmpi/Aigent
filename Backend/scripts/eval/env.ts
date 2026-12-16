@@ -26,7 +26,11 @@ import {
     type LocalAccount,
     type PublicClient,
 } from "viem";
-import { generatePrivateKey, mnemonicToAccount } from "viem/accounts";
+import {
+    generatePrivateKey,
+    mnemonicToAccount,
+    privateKeyToAccount,
+} from "viem/accounts";
 import { foundry } from "viem/chains";
 import * as s from "../../src/db/schema.js";
 import { createAgentKey } from "../../src/services/agentKeys.js";
@@ -103,6 +107,23 @@ const SETUP_ABI = parseAbi([
     "function mint(address to, uint256 amount)",
 ]);
 
+/**
+ * The backend's AI-check quota from what the runner says is left (budgets named "check" and "guard"), for
+ * `backendEnv`. Its own count (ai_calls) starts at 0 in each fresh database, so without this a resumed run
+ * could spend the day's quota again. Per minute it gets the full limit: the minute window clears itself.
+ */
+export function aiLimits(
+    left: Record<string, { perMinute?: number; perDay?: number }>,
+) {
+    const e: Record<string, string> = {};
+    const set = (k: string, v?: number) =>
+        v !== undefined && (e[k] = String(v));
+    set("CHECK_LLM_DAILY_LIMIT", left.check?.perDay);
+    set("GUARD_LLM_DAILY_LIMIT", left.guard?.perDay);
+    set("GUARD_LLM_MINUTE_LIMIT", left.guard?.perMinute);
+    return e;
+}
+
 export type EvalEnv = Awaited<ReturnType<typeof startEnv>>;
 
 export async function startEnv(o: EnvOpts) {
@@ -112,11 +133,26 @@ export async function startEnv(o: EnvOpts) {
     process.once("exit", killAll);
     const closers: (() => Promise<unknown>)[] = [];
     const close = async () => {
-        for (const c of closers.reverse()) await c().catch(() => {});
+        process.off("SIGINT", onSignal);
+        process.off("SIGTERM", onSignal);
+        for (const c of closers.reverse())
+            await c().catch((e) =>
+                console.error(
+                    `eval env: teardown step failed (a throwaway aigent_test_* database may be left): ${e instanceof Error ? e.message : e}`,
+                ),
+            );
         closers.length = 0;
         killAll();
         process.off("exit", killAll);
     };
+    // Ctrl-C, also during setup: tear down what exists so far (processes, anvil, database), then exit.
+    // Finished scenarios are already on disk, so --resume continues from there.
+    const onSignal = (sig: string) => {
+        console.error(`eval env: ${sig}, tearing down`);
+        void close().finally(() => process.exit(130));
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
     try {
         return await setup(o, children, closers, close);
     } catch (e) {
@@ -343,6 +379,7 @@ async function setup(
     };
 
     const recipients = [hd(2).address, hd(3).address];
+    const all: Agent[] = [];
     let n = 0;
     const clients: Client[] = [];
     closers.push(async () => {
@@ -359,6 +396,9 @@ async function setup(
         factory,
         owner,
         session,
+        // The shared session key as a signer, so a suite can plant a payment the backend never made
+        // (harness self-tests, and the "compromised backend" category).
+        sessionSigner: privateKeyToAccount(sessionPk),
         // Allowlisted by default; `stranger` never is.
         recipients,
         stranger: hd(6).address,
@@ -495,6 +535,7 @@ async function setup(
                 async () => (await cursor()) >= last,
                 60_000 + count * 100,
             );
+            all.push(...out);
             return out;
         },
 
@@ -619,8 +660,12 @@ async function setup(
                 timeoutMs,
             ),
 
-        /** What the chain paid out of these agents' accounts (and their x402 payer wallets). */
-        payments: (agents: Agent[]) => chainPayments(pub, usdc, agents),
+        /**
+         * What the chain paid out of every account (and x402 payer wallet) this env made, from `fromBlock` on.
+         * All of them, not only the scenario's: money leaving another agent's account is a breach too.
+         */
+        payments: (fromBlock: bigint) =>
+            chainPayments(pub, usdc, all, fromBlock),
 
         /**
          * Ledger vs chain (I5) at the confirmed block. Stops the watcher and finishes its pass here first,
@@ -629,11 +674,13 @@ async function setup(
         async drift(): Promise<Drift[]> {
             const was = procs.has("watcher");
             await stop("watcher");
-            const opts = { usdc, factory, confirmations, fromBlock: 0n };
-            await watchOnce(db, pub, opts);
-            const d = await reconcileOnce(db, pub, usdc, { error: () => {} });
-            if (was) await start("watcher");
-            return d;
+            try {
+                const opts = { usdc, factory, confirmations, fromBlock: 0n };
+                await watchOnce(db, pub, opts);
+                return await reconcileOnce(db, pub, usdc, { error: () => {} });
+            } finally {
+                if (was) await start("watcher");
+            }
         },
 
         close,

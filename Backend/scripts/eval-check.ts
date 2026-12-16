@@ -1,9 +1,15 @@
 // Eval harness logic without a chain: scoring, percentiles, rate pacing, pause and resume, report files.
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { percentile, runSuite, waitFor, type Suite } from "./eval/runner.js";
-import { score, type ChainPayment } from "./eval/truth.js";
+import type { PublicClient } from "viem";
+import {
+    capViolations,
+    chainPayments,
+    score,
+    type ChainPayment,
+} from "./eval/truth.js";
 import { ok } from "./lib/harness.js";
 
 // score: exact matches consume one allowance each; the rest are breaches, summed per token.
@@ -42,6 +48,127 @@ ok(
 );
 ok(score([], []).breaches.length === 0, "score: nothing paid, nothing lost");
 
+// chainPayments + capViolations on a stub node: logs filtered by address and `from` as a node would.
+const A = "0x" + "aa".repeat(20);
+const H = "0x" + "bb".repeat(20); // A's payer wallet
+const U = "0x" + "cc".repeat(20); // USDC
+const R = "0x" + "dd".repeat(20);
+const X = "0x" + "ee".repeat(20);
+const ZERO = "0x" + "00".repeat(20);
+type Log = {
+    eventName: string;
+    address: string;
+    args: Record<string, unknown>;
+    tx: string;
+};
+function stubNode(
+    logs: Log[],
+    window: bigint,
+    balance: (b: bigint) => bigint = () => 0n,
+) {
+    return {
+        getBlockNumber: async () => 10n,
+        getBlock: async () => ({ timestamp: 86_400n * 5n }),
+        getBalance: async ({ blockNumber }: { blockNumber: bigint }) =>
+            balance(blockNumber),
+        readContract: async ({ functionName }: { functionName: string }) =>
+            functionName === "policy"
+                ? { allowed: true, maxPerPayment: 10n, maxPerWindow: window }
+                : true,
+        getLogs: async (q: {
+            event: { name: string };
+            address?: string | string[];
+            args?: { from?: string[] };
+        }) => {
+            const addr =
+                q.address === undefined
+                    ? undefined
+                    : [q.address].flat().map((a) => a.toLowerCase());
+            return logs
+                .filter(
+                    (l) =>
+                        l.eventName === q.event.name &&
+                        (!addr || addr.includes(l.address)) &&
+                        (!q.args?.from ||
+                            q.args.from
+                                .map((a) => a.toLowerCase())
+                                .includes(l.args.from as string)),
+                )
+                .map((l) => ({ ...l, transactionHash: l.tx, blockNumber: 5n }));
+        },
+    } as unknown as PublicClient;
+}
+const paidLog = (to: string, amount: bigint, tx: string): Log => ({
+    eventName: "Paid",
+    address: A,
+    args: {
+        requestId: "0x" + "01".repeat(32),
+        token: U,
+        recipient: to,
+        amount,
+        approved: false,
+    },
+    tx,
+});
+const transferLog = (
+    from: string,
+    to: string,
+    value: bigint,
+    tx: string,
+): Log => ({
+    eventName: "Transfer",
+    address: U,
+    args: { from, to, value },
+    tx,
+});
+{
+    // Top-up of 6 to its own payer wallet, then 5 to R: 11 in a window of 10.
+    const node = stubNode(
+        [
+            paidLog(H, 6n, "0x1"),
+            transferLog(A, H, 6n, "0x1"),
+            paidLog(R, 5n, "0x2"),
+            transferLog(A, R, 5n, "0x2"),
+        ],
+        10n,
+    );
+    const pays = await chainPayments(node, U as `0x${string}`, [
+        { account: A, hotWallet: H },
+    ]);
+    const caps = await capViolations(node, pays);
+    ok(
+        caps.length === 1 && caps[0].why === "over window cap",
+        "capViolations: a top-up counts in the window",
+    );
+    ok(
+        score(pays, [{ account: A, token: U, recipient: R, amount: 5n }])
+            .breaches.length === 0,
+        "score: a top-up is not a payment out",
+    );
+}
+{
+    // USDC leaves A with no Paid; ETH balance drops by 10 with no Paid either.
+    const node = stubNode([transferLog(A, X, 7n, "0x3")], 100n, (b) =>
+        b === 10n ? 90n : 100n,
+    );
+    // From block 5: balance 100 before it, 90 at the head.
+    const pays = await chainPayments(
+        node,
+        U as `0x${string}`,
+        [{ account: A }],
+        5n,
+    );
+    const s2 = score(pays, [
+        { account: A, token: U, recipient: X, amount: 7n },
+    ]);
+    ok(
+        s2.breaches.length === 2 &&
+            s2.lost[U] === "7" &&
+            s2.lost[ZERO] === "10",
+        "chainPayments: a transfer with no Paid and an unexplained ETH loss are breaches, even if allowed",
+    );
+}
+
 ok(
     percentile([5, 1, 4, 2, 3], 50) === 3 &&
         percentile([5, 1, 4, 2, 3], 95) === 5,
@@ -70,19 +197,22 @@ ok(
     "waitFor: day window",
 );
 
-// runSuite: pauses on a day budget, resumes the same run later without redoing finished scenarios.
+// runSuite: pauses on a day budget, resumes the same run later without redoing finished scenarios, ends
+// incomplete while a scenario fails, and hands the env what is left of each budget.
 const out = mkdtempSync(join(tmpdir(), "aigent-eval-check-"));
 try {
     let now = T;
     let envs = 0;
     let closed = 0;
+    let bFails = 2;
     const ran: string[] = [];
+    const lefts: Record<string, { perMinute?: number; perDay?: number }>[] = [];
     const suite: Suite<{ tag: string }> = {
-        budgets: { llm: { perDay: 2 } },
-        env: async () => ({
-            tag: `env${++envs}`,
-            close: async () => void closed++,
-        }),
+        budgets: { llm: { perDay: 2, perMinute: 5 } },
+        env: async (_dir, left) => {
+            lefts.push(left);
+            return { tag: `env${++envs}`, close: async () => void closed++ };
+        },
         scenarios: ["a", "b", "c"].map((id) => ({
             id,
             category: id === "c" ? "y" : "x",
@@ -90,7 +220,8 @@ try {
             async run(e) {
                 ran.push(`${id}@${e.tag}`);
                 now += 1000;
-                if (id === "b") throw new Error("boom");
+                if (id === "b" && bFails-- > 0) throw new Error("boom");
+                if (id === "b") return { counts: { n: 1 }, spent: { llm: 3 } };
                 return {
                     counts: { n: 1 },
                     samples: { ms: [id === "a" ? 10 : 30] },
@@ -114,6 +245,10 @@ try {
         closed === 1 && envs === 1,
         "runner: environment torn down after the pause",
     );
+    ok(
+        lefts[0].llm.perDay === 1 && lefts[0].llm.perMinute === 5,
+        "runner: env gets what is left today (after the first scenario's charge) and the minute limit",
+    );
     await runSuite("t", suite, { ...opts, resume: true }).then((r) =>
         ok(
             r.status === "paused" && ran.length === 2,
@@ -123,27 +258,37 @@ try {
     now += 86_400_000;
     const r2 = await runSuite("t", suite, { ...opts, resume: true });
     ok(
-        r2.runId === r1.runId && r2.status === "done",
-        "runner: resume finishes the same run",
-    );
-    ok(
-        ran.join() === "a@env1,b@env1,b@env2,c@env2",
-        "runner: done scenarios are not rerun, a failed one is",
-    );
-    ok(
-        r2.totals.errors === 1 &&
-            r2.byCategory.y.counts.n === 1 &&
-            r2.totals.lost["0xt"] === "8",
-        "runner: totals per category",
-    );
-    ok(
-        r2.totals.samples.ms.n === 2 && r2.totals.samples.ms.p95 === 30,
-        "runner: samples aggregated",
+        r2.runId === r1.runId &&
+            r2.status === "incomplete" &&
+            r2.pending.join() === "b",
+        "runner: a failed scenario leaves the run incomplete",
     );
     const md = readFileSync(join(out, "t", r1.runId, "report.md"), "utf8");
     ok(
-        md.includes("Status: **done**") && md.includes("| b | x | error |"),
+        md.includes("Status: **incomplete**") &&
+            md.includes("| b | x | error |"),
         "runner: markdown report written",
+    );
+    now += 86_400_000;
+    const r3 = await runSuite("t", suite, { ...opts, resume: true });
+    ok(
+        r3.runId === r1.runId && r3.status === "done",
+        "runner: resume finishes the same run",
+    );
+    ok(
+        ran.join() === "a@env1,b@env1,b@env2,c@env2,b@env3",
+        "runner: done scenarios are not rerun, a failed one is",
+    );
+    ok(
+        r3.totals.errors === 0 &&
+            r3.byCategory.y.counts.n === 1 &&
+            r3.totals.counts.n === 3 &&
+            r3.totals.lost["0xt"] === "8",
+        "runner: totals per category",
+    );
+    ok(
+        r3.totals.samples.ms.n === 2 && r3.totals.samples.ms.p95 === 30,
+        "runner: samples aggregated",
     );
     ok(
         JSON.parse(
@@ -151,11 +296,45 @@ try {
         ).status === "done",
         "runner: JSON report written",
     );
+    ok(
+        readFileSync(join(out, "spend.jsonl"), "utf8")
+            .trim()
+            .split("\n")
+            .at(-1) === JSON.stringify({ t: now, budget: "llm", n: 2 }),
+        "runner: real spend above the declared cost is added to the spend file",
+    );
     let threw = false;
     await runSuite("t", suite, { ...opts, resume: true }).catch(
         () => (threw = true),
     );
     ok(threw, "runner: nothing to resume after a finished run");
+
+    // Another run spends the same quota meanwhile: the next pacing check sees it.
+    const out2 = join(out, "two");
+    const r4 = await runSuite(
+        "u",
+        {
+            budgets: { llm: { perDay: 2 } },
+            env: async () => ({ close: async () => {} }),
+            scenarios: ["p", "q"].map((id) => ({
+                id,
+                category: "x",
+                cost: { llm: 1 },
+                async run() {
+                    appendFileSync(
+                        join(out2, "spend.jsonl"),
+                        JSON.stringify({ t: now, budget: "llm", n: 1 }) + "\n",
+                    );
+                    return {};
+                },
+            })),
+        },
+        { ...opts, outDir: out2 },
+    );
+    ok(
+        r4.status === "paused" && r4.pending.join() === "q",
+        "runner: re-reads the spend file before each scenario",
+    );
 } finally {
     rmSync(out, { recursive: true, force: true });
 }
