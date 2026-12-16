@@ -1,5 +1,5 @@
 {
-  "id": "88a9a1dc-a949-4345-adc5-4ee87be75fb1",
+  "id": "44404130-f797-4d86-88c5-63aae2d841f4",
   "prevId": "62eba20c-4448-4c44-ba5d-fbd8cdef87eb",
   "version": "7",
   "dialect": "postgresql",
@@ -1139,6 +1139,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "x402_refund_id": {
+          "name": "x402_refund_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1239,6 +1245,19 @@
           "tableTo": "accounts",
           "columnsFrom": [
             "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
+        "payment_requests_x402_refund_id_x402_refunds_id_fk": {
+          "name": "payment_requests_x402_refund_id_x402_refunds_id_fk",
+          "tableFrom": "payment_requests",
+          "tableTo": "x402_refunds",
+          "columnsFrom": [
+            "x402_refund_id"
           ],
           "columnsTo": [
             "id"
@@ -1602,6 +1621,119 @@
         "x402_auths_status_chk": {
           "name": "x402_auths_status_chk",
           "value": "\"x402_auths\".\"status\" in ('open','void','expired','settled')"
+        }
+      },
+      "isRLSEnabled": false
+    },
+    "public.x402_refunds": {
+      "name": "x402_refunds",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "account_id": {
+          "name": "account_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "hot_wallet": {
+          "name": "hot_wallet",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "token": {
+          "name": "token",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "amount": {
+          "name": "amount",
+          "type": "numeric(78, 0)",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "nonce": {
+          "name": "nonce",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "valid_before": {
+          "name": "valid_before",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "signature": {
+          "name": "signature",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {
+        "x402_refunds_account_id_accounts_id_fk": {
+          "name": "x402_refunds_account_id_accounts_id_fk",
+          "tableFrom": "x402_refunds",
+          "tableTo": "accounts",
+          "columnsFrom": [
+            "account_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "x402_refunds_nonce_unique": {
+          "name": "x402_refunds_nonce_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "nonce"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {
+        "x402_refunds_amount_pos": {
+          "name": "x402_refunds_amount_pos",
+          "value": "\"x402_refunds\".\"amount\" > 0"
+        },
+        "x402_refunds_status_chk": {
+          "name": "x402_refunds_status_chk",
+          "value": "\"x402_refunds\".\"status\" in ('open','settled','expired')"
         }
       },
       "isRLSEnabled": false

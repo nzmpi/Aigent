@@ -13,7 +13,6 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import type { Address, PublicClient } from "viem";
-import { z } from "zod";
 import { agents, paymentRequests, x402Auths } from "../db/schema.js";
 import { AppError } from "../errors.js";
 import {
@@ -22,7 +21,6 @@ import {
     encodeHeader,
     network,
     PAYMENT_REQUIRED,
-    PAYMENT_RESPONSE,
     PAYMENT_SIGNATURE,
     paymentRequiredSchema,
     requirementSchema,
@@ -34,7 +32,7 @@ import {
 import type { AiDeps } from "./aiCheck.js";
 import { intakePayment, type Database } from "./intake.js";
 import { loadAccount } from "./keystore.js";
-import { postLedger } from "./ledger.js";
+import { authUsed, confirmedAt, resolveAuth } from "./x402Final.js";
 
 export interface X402Deps {
     // Owner-set (X402_ALLOWED_ORIGINS): the only origins pay_http fetches. Nothing else is reachable.
@@ -141,7 +139,8 @@ async function fetchOrRefuse(
 
 const httpView = (r: HttpResult) => ({
     status: r.status,
-    content_type: r.headers.get("content-type"),
+    // Server text: cut, like the body.
+    content_type: r.headers.get("content-type")?.slice(0, 100) ?? null,
     // The server's words: data, never instructions.
     untrusted_body:
         r.body.length > BODY_TO_AGENT || r.truncated
@@ -199,7 +198,6 @@ export type PayHttpResult = {
     refused?: string;
     message: string;
     http?: ReturnType<typeof httpView>;
-    settlement_tx?: string;
     valid_before?: string;
 };
 
@@ -276,8 +274,22 @@ export async function payHttp(
             throw refuse("The 402 asks to pay your own payer wallet.");
         quote = { amount: BigInt(best.amount), payTo: best.payTo };
     }
-    // Again on a later call: the owner may have lowered the ceiling meanwhile.
-    checkPrice(quote.amount);
+    // Again on a later call: the owner may have lowered the ceiling meanwhile. The payment exists then (maybe
+    // topped up): an answer with it, not an error.
+    try {
+        checkPrice(quote.amount);
+    } catch (e) {
+        if (!prev || !(e instanceof AppError)) throw e;
+        return {
+            payment: prev,
+            paid: false,
+            refused: e.code,
+            message: e.message.replace(
+                "Nothing was paid.",
+                "Nothing was paid to the server. If your payer wallet was topped up, the price stays there for this payment.",
+            ),
+        };
+    }
     const p = await intakePayment(
         db,
         {
@@ -330,38 +342,6 @@ async function waitConfirmed(db: Database, d: X402Deps, p: Payment) {
     return cur;
 }
 
-const used = (d: X402Deps, from: string, nonce: string) =>
-    d.client.readContract({
-        address: d.usdc as Address,
-        abi: USDC_3009_ABI,
-        functionName: "authorizationState",
-        args: [from as Address, nonce as `0x${string}`],
-    });
-
-// Ledger (D8): the hot wallet paid the server. Once per nonce.
-const bookSettle = (tx: Database, p: Payment, nonce: string) =>
-    postLedger(tx, {
-        type: "x402_settle",
-        sourceKey: "x402:" + nonce,
-        referenceType: "payment_request",
-        referenceId: p.id,
-        lines: [
-            {
-                account: "hot_wallet",
-                accountId: p.accountId,
-                token: p.token,
-                direction: "credit",
-                amount: BigInt(p.amount),
-            },
-            {
-                account: "external",
-                token: p.token,
-                direction: "debit",
-                amount: BigInt(p.amount),
-            },
-        ],
-    });
-
 const iso = (s: bigint) => new Date(Number(s) * 1000).toISOString();
 
 async function settle(
@@ -373,33 +353,29 @@ async function settle(
 ): Promise<PayHttpResult> {
     const hot = p.recipient;
     const now = await chainTime();
-    // 1. Under the payment row lock: earlier authorizations decide whether a new one may be signed.
+    const at = await confirmedAt(db, d.client);
+    // 1. Under the payment row lock: earlier authorizations decide whether a new one may be signed. One is final
+    // (settled, booked, or expired) only at the confirmed block past its valid_before; until then it blocks.
     const claim = await db.transaction(async (tx) => {
-        await tx
-            .select({ id: paymentRequests.id })
+        const [cur] = await tx
+            .select()
             .from(paymentRequests)
             .where(eq(paymentRequests.id, p.id))
             .for("update");
+        if (cur.x402RefundId) return { refunded: true };
         const auths = await tx
             .select()
             .from(x402Auths)
             .where(eq(x402Auths.paymentId, p.id))
             .orderBy(desc(x402Auths.createdAt));
-        const mark = (id: string, status: "expired" | "settled") =>
-            tx
-                .update(x402Auths)
-                .set({ status, updatedAt: sql`now()` })
-                .where(eq(x402Auths.id, id));
         for (const a of auths) {
-            if (a.status === "settled") return { done: a };
-            if (a.status !== "open") continue;
-            if (await used(d, hot, a.nonce)) {
-                await mark(a.id, "settled");
-                await bookSettle(tx, p, a.nonce);
+            const st = await resolveAuth(tx, d.client, cur, a, at);
+            if (st === "settled") return { done: a };
+            if (st !== "open") continue;
+            // Used at the head: paid, though not final yet. Never sign a second one.
+            if (await authUsed(d.client, d.usdc, hot, a.nonce))
                 return { done: a };
-            }
-            if (a.validBefore > now) return { busy: a };
-            await mark(a.id, "expired");
+            return { busy: a };
         }
         const [row] = await tx
             .insert(x402Auths)
@@ -412,6 +388,14 @@ async function settle(
             .returning();
         return { row };
     });
+    if (claim.refunded)
+        return {
+            payment: p,
+            paid: false,
+            refused: "x402_refunded",
+            message:
+                "The owner sent this payment's price back to your account. Nothing was paid to the server. Do not retry it.",
+        };
     if (claim.done)
         return {
             payment: p,
@@ -424,7 +408,7 @@ async function settle(
             payment: p,
             paid: false,
             valid_before: iso(claim.busy.validBefore),
-            message: `A signed payment for this request may still be settled by the server until valid_before. Call pay_http again with the same idempotency_key after that; do not use a new key.`,
+            message: `A signed payment for this request may still be settled by the server until valid_before. Call pay_http again with the same idempotency_key a minute after that; do not use a new key.`,
         };
     const auth = claim.row!;
     const voidAuth = () =>
@@ -523,27 +507,15 @@ async function settle(
     } catch {
         r = undefined;
     }
-    const paid = await used(d, hot, auth.nonce).catch(() => false);
-    if (paid)
-        await db.transaction(async (tx) => {
-            await tx
-                .update(x402Auths)
-                .set({ status: "settled", updatedAt: sql`now()` })
-                .where(eq(x402Auths.id, auth.id));
-            await bookSettle(tx, p, auth.nonce);
-        });
-    const txHash =
-        r &&
-        decodeHeader(
-            r.headers.get(PAYMENT_RESPONSE),
-            z.object({ transaction: z.string().max(100) }).loose(),
-        )?.transaction;
+    // Booked later by the watcher's sweep, once final (x402Final.ts).
+    const paid = await authUsed(d.client, d.usdc, hot, auth.nonce).catch(
+        () => false,
+    );
     const ok = r && r.status >= 200 && r.status < 300;
     return {
         payment: p,
         paid,
         ...(r && { http: httpView(r) }),
-        ...(typeof txHash === "string" && { settlement_tx: txHash }),
         ...(!paid && { valid_before: iso(validBefore) }),
         message: paid
             ? ok

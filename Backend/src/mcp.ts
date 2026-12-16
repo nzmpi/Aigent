@@ -313,9 +313,6 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
                             payment: view(r.payment, a.address),
                         }),
                         ...(r.http && { http: r.http }),
-                        ...(r.settlement_tx && {
-                            settlement_tx: r.settlement_tx,
-                        }),
                         ...(r.valid_before && { valid_before: r.valid_before }),
                     };
                 },

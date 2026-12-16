@@ -272,9 +272,8 @@ async function isRepeat(db: Database, p: Payment) {
                 eq(paymentRequests.recipient, p.recipient),
                 eq(paymentRequests.token, p.token),
                 eq(paymentRequests.amount, p.amount),
-                // x402: same server and URL too; every top-up goes to the same hot wallet.
+                // x402: same server too; every top-up goes to the same hot wallet. The URL is agent text: not compared.
                 sql`${paymentRequests.x402PayTo} is not distinct from ${p.x402PayTo}`,
-                sql`${paymentRequests.x402Url} is not distinct from ${p.x402Url}`,
                 ne(paymentRequests.id, p.id),
                 sql`${paymentRequests.createdAt} > ${p.createdAt}::timestamptz - make_interval(secs => ${REPEAT_WINDOW_SECONDS})`,
             ),

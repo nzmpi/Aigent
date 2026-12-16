@@ -6,10 +6,16 @@
 //        approval-settings.ts x402-max <agentId bytes32> <USDC smallest units>      (pay_http price ceiling, M7)
 //        approval-settings.ts hot-wallet <agentId bytes32>   (creates the agent's x402 payer wallet, M7; needs
 //                                                             KEY_ENCRYPTION_PASSWORD; prints the address to allowlist)
+//        approval-settings.ts sweep-hot-wallet <agentId bytes32>   (sends leftover x402 top-ups back to the accounts, M7;
+//                                                             needs RPC_URL, USDC_ADDRESS, KEY_ENCRYPTION_PASSWORD, and
+//                                                             the executor and watcher running to send and book it)
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db, pool } from "../src/db/index.js";
 import { accountPolicies, accounts, agents } from "../src/db/schema.js";
+import { getClient } from "../src/chain/client.js";
+import { config } from "../src/config.js";
 import { createKey } from "../src/services/keystore.js";
+import { refundHotWallet } from "../src/services/x402Refund.js";
 
 const [what, id = "", a = "", b = ""] = process.argv.slice(2);
 const text = process.argv.slice(4).join(" ").trim();
@@ -51,6 +57,24 @@ else if (what === "hot-wallet") {
             `hot wallet ${hot}: allowlist it for USDC on the agent's account, with the x402 servers' payTo`,
         );
     } else changed = [];
+} else if (what === "sweep-hot-wallet" && config.USDC_ADDRESS) {
+    const [ag] = await db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(eq(agents.agentId, id.toLowerCase()));
+    changed = [];
+    if (ag)
+        for (const r of await refundHotWallet(
+            db,
+            getClient(),
+            { usdc: config.USDC_ADDRESS, chainId: config.CHAIN_ID },
+            ag.id,
+        )) {
+            console.log(
+                `account ${r.account}: refund ${r.amount}${r.refundId ? ` (refund ${r.refundId}, sent by the executor)` : ""}, kept ${r.kept} for authorizations that may still settle`,
+            );
+            if (r.refundId) changed.push(r);
+        }
 } else if (what === "ceiling" && /^(none|\d{1,78})$/.test(b))
     changed = await db
         .update(accountPolicies)
@@ -73,7 +97,7 @@ if (!changed?.length) {
     console.error(
         changed
             ? "nothing changed: unknown agent, agent already has a hot wallet, account, or token without a policy"
-            : "usage: ttl <agentId> <seconds, max 86400> | ceiling <account> <token> <smallest units | none> | task <agentId> <text | none> | x402-max <agentId> <smallest units> | hot-wallet <agentId>",
+            : "usage: ttl <agentId> <seconds, max 86400> | ceiling <account> <token> <smallest units | none> | task <agentId> <text | none> | x402-max <agentId> <smallest units> | hot-wallet <agentId> | sweep-hot-wallet <agentId>",
     );
     process.exit(1);
 }

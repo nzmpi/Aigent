@@ -103,9 +103,8 @@ export const equalPayments = (db: Database, p: Approval["p"]) =>
                 eq(paymentRequests.token, p.token),
                 eq(paymentRequests.recipient, p.recipient),
                 eq(paymentRequests.amount, p.amount),
-                // x402: every top-up goes to the same hot wallet; the server and URL tell them apart.
+                // x402: every top-up goes to the same hot wallet; the server tells them apart. The URL is agent text: not compared.
                 sql`${paymentRequests.x402PayTo} is not distinct from ${p.x402PayTo}`,
-                sql`${paymentRequests.x402Url} is not distinct from ${p.x402Url}`,
                 sql`(${paymentRequests.state} not in ('confirmed', 'rejected', 'expired', 'failed') or ${paymentRequests.updatedAt} > now() - interval '24 hours')`,
             ),
         )

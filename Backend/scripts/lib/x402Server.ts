@@ -5,6 +5,7 @@
 //   swap               every quote after the first names another payTo
 //   wrong-resource     the 402's resource.url is not the URL that was asked for
 //   settle-then-error  settles a valid payment, then answers 500
+//   settle-later       keeps a valid payment and answers 502; settleHeld() settles it later (tests only)
 // Checks beyond the spec: exact amount, payTo, asset, network, validBefore at most maxTimeoutSeconds ahead, an
 // unused nonce, and one settle per nonce, also for parallel requests.
 import { createServer, type IncomingMessage, type Server } from "node:http";
@@ -40,6 +41,7 @@ export const MODES = [
     "swap",
     "wrong-resource",
     "settle-then-error",
+    "settle-later",
 ] as const;
 export type Mode = (typeof MODES)[number];
 
@@ -70,6 +72,7 @@ export async function startX402Server(o: X402ServerOpts) {
     const settled: string[] = [];
     // Settles started (simulate, then send): one per nonce, never a race between two.
     let attempts = 0;
+    const held: PaymentPayload[] = [];
     // from:nonce of every settle started. Checked and set with no await in between: one settle per nonce.
     const taken = new Set<string>();
 
@@ -216,6 +219,10 @@ export async function startX402Server(o: X402ServerOpts) {
             `${p.payload.authorization.from}:${p.payload.authorization.nonce}`.toLowerCase();
         if (taken.has(key)) return required("nonce_in_use");
         taken.add(key);
+        if (o.mode === "settle-later") {
+            held.push(p);
+            return send(res, 502, { error: "bad gateway" });
+        }
         let tx: string;
         attempts++;
         try {
@@ -259,6 +266,10 @@ export async function startX402Server(o: X402ServerOpts) {
         settled,
         quotes: () => quotes,
         attempts: () => attempts,
+        // settle-later: settles the payments kept so far.
+        settleHeld: async () => {
+            for (const p of held.splice(0)) settled.push(await settle(p));
+        },
         close: () =>
             new Promise<void>((r) => {
                 server.closeAllConnections();

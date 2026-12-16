@@ -193,6 +193,10 @@ export function checkMessages(
     ];
 }
 
+// Every field of the agent's own text: the purpose and, for x402, the URL (its query can carry an injection too).
+export const guardText = (p: Payment) =>
+    [p.purpose, p.x402Url].filter((x) => x?.trim()).join("\n");
+
 /** Guard, then check. Never throws: every failure is `ai_unavailable`. Runs outside any transaction. */
 export async function aiReview(
     db: Database,
@@ -204,7 +208,7 @@ export async function aiReview(
 ): Promise<AiResult> {
     const unavailable = { hold: "ai_unavailable" as const };
     const kinds = [
-        ...(ai.guard && p.purpose.trim() ? (["guard"] as const) : []),
+        ...(ai.guard && guardText(p).trim() ? (["guard"] as const) : []),
         ...(ai.check ? (["check"] as const) : []),
     ];
     if (!kinds.length) return { hold: null };
@@ -223,7 +227,7 @@ export async function aiReview(
             let score: number | null;
             try {
                 const r = await ai.guard!.chat({
-                    messages: [{ role: "user", content: p.purpose }],
+                    messages: [{ role: "user", content: guardText(p) }],
                     timeoutMs: TIMEOUT_MS,
                 });
                 score = guardScore(r.content);

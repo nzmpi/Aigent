@@ -1,6 +1,13 @@
-import { eq } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { erc20Abi, type Address, type PublicClient } from "viem";
-import { accounts, chainCursors } from "../db/schema.js";
+import {
+    accounts,
+    agents,
+    chainCursors,
+    ledgerEntries,
+    paymentRequests,
+    x402Auths,
+} from "../db/schema.js";
 import type { Database } from "./intake.js";
 import { accountBalance } from "./ledger.js";
 import { CURSOR } from "./watcher.js";
@@ -66,6 +73,60 @@ export async function reconcileOnce(
                     block,
                 });
         }
+    }
+    // Hot wallets (M7), per agent over all its accounts. A settle is booked only once final (x402Final.ts): until
+    // then the chain may be lower than the ledger by at most the open authorizations' amounts, never higher.
+    const U = usdc.toLowerCase();
+    for (const ag of await db
+        .select({ id: agents.id, hot: agents.hotWallet })
+        .from(agents)
+        .where(isNotNull(agents.hotWallet))) {
+        const [{ v }] = await db
+            .select({
+                v: sql<string>`coalesce(sum(case when ${ledgerEntries.direction} = 'debit' then ${ledgerEntries.amount} else -${ledgerEntries.amount} end), 0)`,
+            })
+            .from(ledgerEntries)
+            .innerJoin(accounts, eq(accounts.id, ledgerEntries.accountId))
+            .where(
+                and(
+                    eq(ledgerEntries.accountType, "hot_wallet"),
+                    eq(ledgerEntries.token, U),
+                    eq(accounts.agentId, ag.id),
+                ),
+            );
+        const [{ open }] = await db
+            .select({
+                open: sql<string>`coalesce(sum(${paymentRequests.amount}), 0)`,
+            })
+            .from(x402Auths)
+            .innerJoin(
+                paymentRequests,
+                eq(paymentRequests.id, x402Auths.paymentId),
+            )
+            .where(
+                and(
+                    eq(x402Auths.status, "open"),
+                    eq(paymentRequests.agentId, ag.id),
+                ),
+            );
+        const ledger = BigInt(v);
+        const onchain = await client.readContract({
+            address: usdc as Address,
+            abi: erc20Abi,
+            functionName: "balanceOf",
+            args: [ag.hot as Address],
+            blockNumber: block,
+        });
+        if (onchain > ledger || ledger - onchain > BigInt(open))
+            drift.push({
+                accountId: "hot_wallet:" + ag.id,
+                address: ag.hot!,
+                token: U,
+                ledger,
+                chain: onchain,
+                diff: onchain - ledger,
+                block,
+            });
     }
     for (const d of drift)
         log.error(

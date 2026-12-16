@@ -163,6 +163,9 @@ export const paymentRequests = pgTable(
         // from there. pay_to is the server's recipient the policy checked; url is the agent's text (untrusted).
         x402PayTo: text("x402_pay_to"),
         x402Url: text("x402_url"),
+        // Set while an owner refund (x402_refunds) holds this payment's top-up: pay_http will not finish it.
+        // Cleared when that refund expires unused.
+        x402RefundId: uuid("x402_refund_id").references(() => x402Refunds.id),
         createdAt: createdAt(),
         updatedAt: updatedAt(),
     },
@@ -245,6 +248,38 @@ export const x402Auths = pgTable(
         check(
             "x402_auths_status_chk",
             sql`${t.status} in ('open','void','expired','settled')`,
+        ),
+    ],
+);
+
+// Owner refund of a hot wallet's leftover top-ups to one account (M7): an EIP-3009 transfer hot wallet -> account,
+// signed by the hot wallet and sent by a relayer through the executor (job x402_refund). The watcher books the
+// Transfer; the x402 sweep sets the final status once a confirmed block is past valid_before.
+export const x402Refunds = pgTable(
+    "x402_refunds",
+    {
+        id: uuid("id").primaryKey().defaultRandom(),
+        accountId: uuid("account_id")
+            .notNull()
+            .references(() => accounts.id),
+        hotWallet: text("hot_wallet").notNull(),
+        token: text("token").notNull(),
+        amount: bigAmount("amount").notNull(),
+        nonce: text("nonce").notNull().unique(),
+        validBefore: bigint("valid_before", { mode: "bigint" }).notNull(),
+        // Moves money only to our own account; still never logged.
+        signature: text("signature").notNull(),
+        status: text("status")
+            .$type<"open" | "settled" | "expired">()
+            .notNull(),
+        createdAt: createdAt(),
+        updatedAt: updatedAt(),
+    },
+    (t) => [
+        check("x402_refunds_amount_pos", sql`${t.amount} > 0`),
+        check(
+            "x402_refunds_status_chk",
+            sql`${t.status} in ('open','settled','expired')`,
         ),
     ],
 );
