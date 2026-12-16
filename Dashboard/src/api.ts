@@ -28,6 +28,10 @@ export interface Row {
     ai_verdict: "consistent" | "suspicious" | null;
     untrusted_ai_reason: string | null;
     untrusted_ai_summary: string | null;
+    // x402 (M7): set when the payment tops up the agent's payer wallet, which then pays this server.
+    x402_pay_to?: string | null;
+    x402_pay_to_allowlisted?: boolean | null;
+    untrusted_x402_url?: string | null;
     request_id: string;
     created_at: string;
     expires_at: string;

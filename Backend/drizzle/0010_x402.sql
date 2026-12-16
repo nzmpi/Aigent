@@ -1,0 +1,21 @@
+CREATE TABLE "x402_auths" (
+	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"payment_id" uuid NOT NULL,
+	"nonce" text NOT NULL,
+	"valid_before" bigint NOT NULL,
+	"status" text NOT NULL,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+	CONSTRAINT "x402_auths_nonce_unique" UNIQUE("nonce"),
+	CONSTRAINT "x402_auths_status_chk" CHECK ("x402_auths"."status" in ('open','void','expired','settled'))
+);
+--> statement-breakpoint
+ALTER TABLE "agents" ADD COLUMN "hot_wallet" text;--> statement-breakpoint
+ALTER TABLE "agents" ADD COLUMN "x402_max_price" numeric(78, 0) DEFAULT '1000000' NOT NULL;--> statement-breakpoint
+ALTER TABLE "payment_requests" ADD COLUMN "x402_pay_to" text;--> statement-breakpoint
+ALTER TABLE "payment_requests" ADD COLUMN "x402_url" text;--> statement-breakpoint
+ALTER TABLE "x402_auths" ADD CONSTRAINT "x402_auths_payment_id_payment_requests_id_fk" FOREIGN KEY ("payment_id") REFERENCES "public"."payment_requests"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+CREATE INDEX "x402_auths_payment_idx" ON "x402_auths" USING btree ("payment_id");--> statement-breakpoint
+ALTER TABLE "agents" ADD CONSTRAINT "agents_hot_wallet_unique" UNIQUE("hot_wallet");--> statement-breakpoint
+ALTER TABLE "agents" ADD CONSTRAINT "agents_x402_max_price_nonneg" CHECK ("agents"."x402_max_price" >= 0);--> statement-breakpoint
+ALTER TABLE "payment_requests" ADD CONSTRAINT "payment_requests_x402_chk" CHECK (("payment_requests"."x402_pay_to" is null) = ("payment_requests"."x402_url" is null));

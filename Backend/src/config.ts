@@ -47,6 +47,23 @@ const schema = z.object({
     AI_CHECKS_PER_AGENT_HOUR: z.coerce.number().int().min(0).default(10),
     AI_CHECKS_PER_AGENT_MINUTE: z.coerce.number().int().min(0).default(3),
     KEY_ENCRYPTION_PASSWORD: z.string().min(32).optional(),
+    // x402 (M7): comma-separated origins pay_http may fetch (e.g. http://127.0.0.1:4021). Empty: no pay_http.
+    X402_ALLOWED_ORIGINS: z
+        .string()
+        .default("")
+        .transform((s) =>
+            s
+                .split(",")
+                .map((o) => o.trim())
+                .filter(Boolean),
+        )
+        .pipe(z.array(z.url().transform((u) => new URL(u).origin))),
+    // How long one pay_http call waits for the hot-wallet top-up to be confirmed.
+    X402_WAIT_MS: z.coerce.number().int().min(0).default(30_000),
+    // Per HTTP request to the x402 server, body included.
+    X402_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+    // Longest life of a signed EIP-3009 authorization (validBefore - chain time).
+    X402_VALID_SECONDS: z.coerce.number().int().min(10).max(600).default(60),
 });
 
 // Empty values in .env mean "unset".

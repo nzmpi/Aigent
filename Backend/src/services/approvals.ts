@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, isNotNull, ne, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import type { Hex, PublicClient } from "viem";
 import { simulateApproval, toIntent } from "../chain/account.js";
 import {
@@ -15,6 +16,9 @@ import { withPayment } from "./watcher.js";
 
 export const OWNER_REJECTED = "owner_rejected";
 
+// x402 (M7): the allowlist entry of the server's payTo, next to the one of the hot wallet.
+const payToAllow = alias(accountRecipients, "pay_to_allow");
+
 // Requests that needed the owner, with what the dashboard shows. Policy and allowlist are the current mirror.
 const select = (db: Database) =>
     db
@@ -26,6 +30,7 @@ const select = (db: Database) =>
             maxPerPayment: accountPolicies.maxPerPayment,
             maxPerWindow: accountPolicies.maxPerWindow,
             allowlisted: isNotNull(accountRecipients.recipient),
+            payToAllowlisted: isNotNull(payToAllow.recipient),
         })
         .from(paymentRequests)
         .innerJoin(agents, eq(agents.id, paymentRequests.agentId))
@@ -43,6 +48,14 @@ const select = (db: Database) =>
                 eq(accountRecipients.accountId, paymentRequests.accountId),
                 eq(accountRecipients.token, paymentRequests.token),
                 eq(accountRecipients.recipient, paymentRequests.recipient),
+            ),
+        )
+        .leftJoin(
+            payToAllow,
+            and(
+                eq(payToAllow.accountId, paymentRequests.accountId),
+                eq(payToAllow.token, paymentRequests.token),
+                eq(payToAllow.recipient, paymentRequests.x402PayTo),
             ),
         );
 export type Approval = Awaited<ReturnType<typeof getApproval>>;
@@ -90,6 +103,9 @@ export const equalPayments = (db: Database, p: Approval["p"]) =>
                 eq(paymentRequests.token, p.token),
                 eq(paymentRequests.recipient, p.recipient),
                 eq(paymentRequests.amount, p.amount),
+                // x402: every top-up goes to the same hot wallet; the server and URL tell them apart.
+                sql`${paymentRequests.x402PayTo} is not distinct from ${p.x402PayTo}`,
+                sql`${paymentRequests.x402Url} is not distinct from ${p.x402Url}`,
                 sql`(${paymentRequests.state} not in ('confirmed', 'rejected', 'expired', 'failed') or ${paymentRequests.updatedAt} > now() - interval '24 hours')`,
             ),
         )

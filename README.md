@@ -47,7 +47,7 @@ For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approv
 | `POST /:id/approve` `{"signature":"0x.."}` | `queued`; errors: `bad_signature` 400, `expired`, `not_pending`, `simulation_failed` 409 |
 | `POST /:id/reject` | `rejected` |
 
-`untrusted_purpose` is the agent's own text: show it as plain text only. `ai_verdict` (`consistent`, `suspicious` or null when no check ran or it failed), `untrusted_ai_reason` and `untrusted_ai_summary` come from the [AI check](#ai-check): model output fed by the agent's text, so plain text only too. `reason` can also be `ai_flagged`, `ai_unavailable` or `repeat_payment`.
+`untrusted_purpose` is the agent's own text: show it as plain text only. For an [x402](#x402-pay_http) payment, `recipient` is the agent's payer wallet and `x402_pay_to` the server it then pays (`x402_pay_to_allowlisted`); `untrusted_x402_url` is the agent's text. `ai_verdict` (`consistent`, `suspicious` or null when no check ran or it failed), `untrusted_ai_reason` and `untrusted_ai_summary` come from the [AI check](#ai-check): model output fed by the agent's text, so plain text only too. `reason` can also be `ai_flagged`, `ai_unavailable` or `repeat_payment`.
 
 Settings, changed only by someone with access to the database:
 
@@ -56,6 +56,8 @@ cd Backend
 npm run approval-settings -- ttl <agentId> <seconds>                            # time to approve, default 900, max 86400 (24 h)
 npm run approval-settings -- ceiling <account> <token> <smallest units | none>  # above it: rejected, the owner is not asked
 npm run approval-settings -- task <agentId> <text | none>                       # the agent's job, for the AI check (trusted)
+npm run approval-settings -- x402-max <agentId> <smallest units>                # highest x402 price, default 1000000 (1 USDC)
+npm run approval-settings -- hot-wallet <agentId>                               # creates the agent's x402 payer wallet
 ```
 
 ## Approval page
@@ -109,6 +111,24 @@ Before a payment is decided, the backend runs, in this order: the hard rules (to
 - **Quota**, counted in the `ai_calls` table over rolling windows: `CHECK_LLM_DAILY_LIMIT` and `GUARD_LLM_DAILY_LIMIT` per 24 h (100), `GUARD_LLM_MINUTE_LIMIT` (10), and per agent `AI_CHECKS_PER_AGENT_HOUR` (10) and `AI_CHECKS_PER_AGENT_MINUTE` (3) calls per model, so one agent's burst cannot spend the day or the guard's minute for the others. Each payment gets at most one guard and one check call (unique in `ai_calls`): a retry of the same key while the first call is still being checked gets no call and goes to approval (`ai_unavailable`), and so does the executor's sweep of a request left `received` by a crash mid-check; a retry after the decision returns it with no call. Payments that go to approval anyway (over a cap, new recipient) are checked only while more than 20% of the day is left, so the owner sees a verdict; the rest is kept for payments that would pay without the owner.
 - Both models use `LLM_BASE_URL` and `LLM_API_KEY`. **Neither model set: no guard and no check**, as before M6; the repeat rule still applies. One set: only that one runs.
 - **What the agent sees**: `awaiting_approval` with reason `owner_review` for both a flag and a failure, never the verdict, reason, summary or score, so it cannot tune an attack. A repeat is named (`repeat_payment`), so an honest agent stops asking.
+
+## x402 (pay_http)
+
+The MCP tool `pay_http` (`url`, `max_price`, `idempotency_key`, `purpose`) fetches a URL and pays an [x402 v2](https://github.com/x402-foundation/x402) `exact` USDC price if the server asks for one (402).
+
+- **Origins**: only those in `X402_ALLOWED_ORIGINS` (owner-set, `.env`); empty means no `pay_http` tool. Plain `GET`, no redirects, 10 s timeout (`X402_TIMEOUT_MS`), body cut at 64 KiB. The answer goes to the agent as `untrusted_body`.
+- **Price**: the cheapest `exact` requirement in USDC on this chain, with our USDC's EIP-712 domain. It must be at most the agent's `max_price` and the owner's per-agent `x402-max`; the lower one wins and the refusal names it. The 402's `resource.url` must equal the URL.
+- **Policy**: then it is a payment like any other, from the account to the agent's payer wallet (hot wallet, D6) for exactly the price: caps, repeat rule (same URL, server and price), guard, AI check and approval apply. Both the payer wallet and the server's `payTo` must be on the allowlist for USDC (D1); the contract checks only the payer wallet, the backend checks `payTo`. A plain `request_payment` to a payer wallet is refused.
+- **Pay**: once the top-up is confirmed, it asks for a fresh 402 and refuses unless it has the same price and `payTo` (a server that raises the price or swaps the recipient is refused), signs EIP-3009 from the payer wallet for exactly that (random nonce, `validBefore` at most `X402_VALID_SECONDS` (60) or the server's `maxTimeoutSeconds` ahead of chain time), retries with `PAYMENT-SIGNATURE` and reads the chain: `paid` is true only when the nonce was used.
+- **Waiting**: approval, a top-up not confirmed within `X402_WAIT_MS` (30 s), or a signed authorization still valid end the call. The agent calls again with the same key and arguments, and the call goes on from there. One signed authorization per payment may be usable at a time, so it never pays twice; the same key after a payment answers "Already paid" (the server's answer is not stored).
+- **Leftovers**: if it is refused after the top-up (price or recipient changed, server gone) or the server never settles, the price stays in the payer wallet, kept for that payment: the same key can still finish it. There is no automatic refund to the account yet.
+
+Local test server (anvil only): `npm run x402-server -- [honest|raise|swap|wrong-resource|settle-then-error]` on `http://127.0.0.1:4021`, price 0.01 USDC to anvil's account 4, which `demo-setup` allowlists with the payer wallet. `raise` asks twice the price and `swap` another `payTo` after the first quote; `settle-then-error` takes the payment and answers 500. It checks more than the spec asks: exact amount, `payTo`, asset, network, `validBefore` within `maxTimeoutSeconds`, an unused nonce, and one settle per nonce under parallel requests.
+
+```sh
+npm run x402-server -- honest     # terminal 3, after demo-setup
+npm run demo-agent -- "Buy the weather report at http://127.0.0.1:4021/weather for at most 0.05 USDC and tell me what it says."
+```
 
 ## Demo agent
 

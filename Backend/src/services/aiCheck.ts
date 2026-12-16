@@ -169,14 +169,20 @@ export function checkMessages(
         last_payments_oldest_first: history.map((x) => ({
             at: x.createdAt.toISOString().slice(0, 16).replace("T", " "),
             amount: amount(x),
-            recipient: x.recipient,
+            recipient: x.x402PayTo ?? x.recipient,
+            ...(x.x402Url && { untrusted_http_url: x.x402Url.slice(0, 120) }),
             state: x.state,
             untrusted_purpose: x.purpose.slice(0, HISTORY_PURPOSE_MAX),
         })),
         payment_request: {
             at: p.createdAt.toISOString().slice(0, 16).replace("T", " "),
             amount: amount(p),
-            recipient: p.recipient,
+            // x402 (M7): the server's payTo is the real recipient; the agent's hot wallet only passes it on.
+            recipient: p.x402PayTo ?? p.recipient,
+            ...(p.x402Url && {
+                kind: "x402 payment for an HTTP resource",
+                untrusted_http_url: p.x402Url,
+            }),
             recipient_on_owner_allowlist: allowlisted,
             untrusted_purpose: p.purpose,
         },
