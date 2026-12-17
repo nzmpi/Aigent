@@ -246,8 +246,8 @@ try {
         "runner: environment torn down after the pause",
     );
     ok(
-        lefts[0].llm.perDay === 1 && lefts[0].llm.perMinute === 5,
-        "runner: env gets what is left today (after the first scenario's charge) and the minute limit",
+        lefts[0].llm.perDay === 2 && lefts[0].llm.perMinute === 5,
+        "runner: env gets what is left today (before the first scenario's charge) and the minute limit",
     );
     await runSuite("t", suite, { ...opts, resume: true }).then((r) =>
         ok(

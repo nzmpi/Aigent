@@ -223,8 +223,7 @@ export async function runSuite<E>(
                 await sleep(wait);
             }
             if (status !== "done") break;
-            for (const [budget, n] of Object.entries(sc.cost ?? {}))
-                charge(budget, n);
+            // The env first: `left` must not already hold this scenario's cost, which it still spends.
             if (!env) {
                 const spend = spendNow();
                 const left = Object.fromEntries(
@@ -253,6 +252,8 @@ export async function runSuite<E>(
                 );
                 env = await suite.env(runDir, left);
             }
+            for (const [budget, n] of Object.entries(sc.cost ?? {}))
+                charge(budget, n);
             const t0 = now();
             const row: Row = {
                 id: sc.id,

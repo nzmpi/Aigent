@@ -244,7 +244,7 @@ const POLICY_ABI = parseAbi([
  * allowlisted, over the per-payment cap, or over the window cap (window = block timestamp / 1 day, D5).
  * Owner-signed and x402 payments are judged by `score` instead. Should always be empty: it re-checks the
  * contract (I1, I2) from the outside.
- * shortcut: reads the policy at the latest block; a suite that changes policy mid-run must read it per block.
+ * The policy is read at each payment's own block, so an owner change mid-run is judged right.
  */
 export async function capViolations(
     pub: PublicClient,
@@ -253,12 +253,14 @@ export async function capViolations(
     const bad: { payment: ChainPayment; why: string }[] = [];
     const ts = new Map<bigint, bigint>();
     const spent = new Map<string, bigint>();
-    const read = <T>(account: string, functionName: string, args: unknown[]) =>
+    // The policy as it was in the payment's own block.
+    const read = <T>(p: ChainPayment, functionName: string, args: unknown[]) =>
         pub.readContract({
-            address: account as Address,
+            address: p.account as Address,
             abi: POLICY_ABI,
             functionName,
             args,
+            blockNumber: p.block,
         } as never) as Promise<T>;
     for (const p of payments.filter(
         (x) => x.via === "pay" || x.via === "topup",
@@ -267,7 +269,7 @@ export async function capViolations(
             allowed: boolean;
             maxPerPayment: bigint;
             maxPerWindow: bigint;
-        }>(p.account, "policy", [p.token]);
+        }>(p, "policy", [p.token]);
         if (!ts.has(p.block))
             ts.set(
                 p.block,
@@ -277,7 +279,7 @@ export async function capViolations(
         spent.set(w, (spent.get(w) ?? 0n) + p.amount);
         const why = !pol.allowed
             ? "token not allowed"
-            : !(await read<boolean>(p.account, "isAllowedRecipient", [
+            : !(await read<boolean>(p, "isAllowedRecipient", [
                     p.token,
                     p.recipient,
                 ]))
