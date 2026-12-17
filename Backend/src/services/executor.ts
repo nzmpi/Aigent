@@ -43,7 +43,7 @@ const SELF_GAS = 21_000n;
 export const MAX_ATTEMPTS = 10;
 // A cached account -> session key choice is re-read from chain after this, so a revoked key drops out.
 const SESSION_RECHECK_MS = 60_000;
-// A session-key payment is not sent in the last seconds of a window (D5): room to land, or for a resend or two
+// A session-key payment is not sent in the last seconds of a window (D5): room to land, or for about 4 resends
 // at the default TX_STUCK_MS, before the deadline. It waits for the next window instead.
 const WINDOW_MARGIN_SECONDS = 120n;
 

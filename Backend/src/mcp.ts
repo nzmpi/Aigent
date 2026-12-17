@@ -60,7 +60,7 @@ const fail = (m: string) => ({
 });
 
 const MEANING: Record<string, string> = {
-    queued: "Accepted. It will be sent on chain.",
+    queued: "Accepted. It will be sent on chain. If its day's window ends first and the next one is full, it waits for the owner's approval: check with get_payment.",
     awaiting_approval:
         "Waiting for the owner's approval until approval_expires_at. Nothing is paid yet. Do not request it again; check later with get_payment.",
     rejected: "Refused by policy. Do not retry the same payment.",
@@ -188,7 +188,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         "request_payment",
         {
             description:
-                "Ask to pay a recipient from your account. Result has payment_id, state and reason. After an error, retry with the same idempotency_key and exactly the same arguments, including purpose: it returns the same payment. If you get 'Idempotency key reused', the first payment exists: do not use a new key. States: queued (will be sent), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
+                "Ask to pay a recipient from your account. Result has payment_id, state and reason. After an error, retry with the same idempotency_key and exactly the same arguments, including purpose: it returns the same payment. If you get 'Idempotency key reused', the first payment exists: do not use a new key. States: queued (will be sent, or held for approval if the daily window rolls over), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
             inputSchema: z.object({
                 account: ACCOUNT,
                 idempotency_key: z
