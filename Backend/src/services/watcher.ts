@@ -16,10 +16,9 @@ import {
     keyStore,
     paymentRequests,
     relayerTxs,
-    reservations,
 } from "../db/schema.js";
 import { errLog } from "../errors.js";
-import type { Database } from "./intake.js";
+import { release, type Database } from "./intake.js";
 import { reconcileOnce } from "./reconcile.js";
 import { sweepX402 } from "./x402Final.js";
 import {
@@ -539,20 +538,7 @@ async function failLapsed(db: Database, client: PublicClient, safe: bigint) {
 
 // -> failed, reservation released (D9). Call under withPayment's locks.
 export async function failPayment(tx: Database, p: Payment, reason: string) {
-    if (p.windowIndex !== null)
-        await tx
-            .update(reservations)
-            .set({
-                reserved: sql`${reservations.reserved} - ${p.amount}`,
-                updatedAt: sql`now()`,
-            })
-            .where(
-                and(
-                    eq(reservations.accountId, p.accountId),
-                    eq(reservations.token, p.token),
-                    eq(reservations.windowIndex, p.windowIndex),
-                ),
-            );
+    if (p.windowIndex !== null) await release(tx, p, p.windowIndex);
     await setPayment(tx, p.id, { state: "failed", reason, windowIndex: null });
 }
 

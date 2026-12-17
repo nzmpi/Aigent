@@ -373,43 +373,116 @@ export async function finishReceived(
         if (d.state === "queued" && hold)
             d = { state: "awaiting_approval", reason: hold };
 
-        if (d.state === "awaiting_approval") {
-            const [{ ttl }] = await tx
-                .select({ ttl: agents.approvalTtlSeconds })
-                .from(agents)
-                .where(eq(agents.id, row.agentId));
+        if (d.state === "awaiting_approval")
             return move({
                 ...d,
-                approvalExpiresAt: sql`now() + make_interval(secs => ${ttl})`,
-                approvalDeadline: chainTime + BigInt(ttl) + LANDING_SECONDS,
+                ...(await approvalFields(tx, row.agentId, chainTime)),
             });
-        }
         if (d.state !== "queued") return move(d);
-        await tx
-            .insert(reservations)
-            .values({
-                accountId: acct.id,
-                token: i.token,
-                windowIndex,
-                reserved: i.amount.toString(),
-            })
-            .onConflictDoUpdate({
-                target: [
-                    reservations.accountId,
-                    reservations.token,
-                    reservations.windowIndex,
-                ],
-                set: {
-                    reserved: sql`${reservations.reserved} + ${i.amount.toString()}`,
-                    updatedAt: sql`now()`,
-                },
-            });
+        await reserve(tx, row, windowIndex);
         await tx.insert(jobs).values({
             type: SUBMIT_PAYMENT,
             payload: { paymentId: id },
         });
         return move({ state: "queued", reason: null, windowIndex });
     });
+}
+
+// awaiting_approval needs both: the approval page's expiry and the deadline the owner signs.
+async function approvalFields(
+    tx: Database,
+    agentId: string,
+    chainTime: bigint,
+) {
+    const [{ ttl }] = await tx
+        .select({ ttl: agents.approvalTtlSeconds })
+        .from(agents)
+        .where(eq(agents.id, agentId));
+    return {
+        approvalExpiresAt: sql`now() + make_interval(secs => ${ttl})`,
+        approvalDeadline: chainTime + BigInt(ttl) + LANDING_SECONDS,
+    };
+}
+
+// Adds the payment's amount to a window's reservation. Under the account row lock.
+async function reserve(
+    tx: Database,
+    p: Pick<Payment, "accountId" | "token" | "amount">,
+    windowIndex: bigint,
+) {
+    await tx
+        .insert(reservations)
+        .values({
+            accountId: p.accountId,
+            token: p.token,
+            windowIndex,
+            reserved: p.amount,
+        })
+        .onConflictDoUpdate({
+            target: [
+                reservations.accountId,
+                reservations.token,
+                reservations.windowIndex,
+            ],
+            set: {
+                reserved: sql`${reservations.reserved} + ${p.amount}`,
+                updatedAt: sql`now()`,
+            },
+        });
+}
+
+// Frees it again. Under the account row lock.
+export async function release(
+    tx: Database,
+    p: Pick<Payment, "accountId" | "token" | "amount">,
+    windowIndex: bigint,
+) {
+    await tx
+        .update(reservations)
+        .set({
+            reserved: sql`${reservations.reserved} - ${p.amount}`,
+            updatedAt: sql`now()`,
+        })
+        .where(
+            and(
+                eq(reservations.accountId, p.accountId),
+                eq(reservations.token, p.token),
+                eq(reservations.windowIndex, windowIndex),
+            ),
+        );
+}
+
+/**
+ * D5 update: a queued session-key payment whose reserved window has ended moves to the current one, with the
+ * rules checked again as at intake. Its old reservation is freed and, if it still fits, the new one taken, in the
+ * caller's transaction: it counts in exactly one window. If not: to approval (or rejected, on a hard rule), with no
+ * reservation. Call under the account and request row locks. Returns the new state.
+ */
+export async function moveWindow(
+    tx: Database,
+    p: Payment,
+    windowIndex: bigint,
+    chainTime: bigint,
+) {
+    await release(tx, p, p.windowIndex!);
+    const s = await ruleInputs(tx, p, windowIndex);
+    const d = decide(s.policy, s.allowlisted, s.reserved, BigInt(p.amount));
+    const set = (x: PgUpdateSetSource<typeof paymentRequests>) =>
+        tx
+            .update(paymentRequests)
+            .set({ ...x, updatedAt: sql`now()` })
+            .where(eq(paymentRequests.id, p.id));
+    if (d.state === "queued") {
+        await reserve(tx, p, windowIndex);
+        await set({ windowIndex });
+    } else
+        await set({
+            ...d,
+            windowIndex: null,
+            ...(d.state === "awaiting_approval" &&
+                (await approvalFields(tx, p.agentId, chainTime))),
+        });
+    return d.state;
 }
 
 export const SUBMIT_PAYMENT = "submit_payment";

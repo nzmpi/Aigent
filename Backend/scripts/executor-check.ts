@@ -137,7 +137,11 @@ try {
         functionName: "predict",
         args: [owner, agentId, 1n],
     })) as Address;
-    const setCap = (maxPerPayment: bigint, account = acct) =>
+    const setCap = (
+        maxPerPayment: bigint,
+        account = acct,
+        maxPerWindow = 1_000_000n,
+    ) =>
         send(account, acctAbi, "setPolicies", [
             [
                 {
@@ -145,7 +149,7 @@ try {
                     policy: {
                         allowed: true,
                         maxPerPayment,
-                        maxPerWindow: 1_000_000n,
+                        maxPerWindow,
                     },
                 },
             ],
@@ -535,16 +539,108 @@ try {
     await confirm();
     ok((await row(stale.id)).state === "confirmed", "sweep: confirmed");
 
-    // 8. Deadline clamped to the reserved window (D5): claimed after midnight -> Expired -> failed, no Paid.
+    // 8. Window rollover (D5 update). Intake at 23:59:58: too close to midnight to send. Claimed after midnight:
+    // moved into the new window, caps checked again, old reservation freed, paid once.
+    const at = async (timestamp: bigint) => {
+        await test.setNextBlockTimestamp({ timestamp });
+        await mine(1);
+    };
+    const jobOf = async (paymentId: string) =>
+        (
+            await db
+                .select()
+                .from(s.jobs)
+                .where(sql`${s.jobs.payload}->>'paymentId' = ${paymentId}`)
+        )[0];
+    const due = (paymentId: string) =>
+        db
+            .update(s.jobs)
+            .set({ runAt: new Date(0) })
+            .where(sql`${s.jobs.payload}->>'paymentId' = ${paymentId}`);
+    const day = await windowIndex();
+    const midnight = (day + 1n) * 86_400n;
+    await at(midnight - 2n);
+    const old8 = await reserved(A, day);
     const p8 = await intake(5n);
-    await nextDay();
+    ok(
+        p8.state === "queued" &&
+            p8.windowIndex === day &&
+            (await reserved(A, day)) === old8 + 5n,
+        "rollover: queued and reserved at 23:59:58",
+    );
     await submitQueued(db, pub, o, log);
+    const j8 = await jobOf(p8.id);
+    ok(
+        (await row(p8.id)).state === "queued" &&
+            !(await txOf(p8.id)) &&
+            j8.status === "pending" &&
+            j8.attempts === 0 &&
+            j8.runAt.getTime() > Date.now(),
+        "rollover: not sent in the last seconds of the window, job waits",
+    );
+    await due(p8.id);
+    await at(midnight + 1n);
+    await submitQueued(db, pub, o, log);
+    const s8 = await row(p8.id);
+    ok(
+        s8.state === "submitted" &&
+            s8.windowIndex === day + 1n &&
+            s8.signedDeadline! <= midnight + 86_399n &&
+            (await reserved(A, day)) === old8 &&
+            (await reserved(A, day + 1n)) === 5n,
+        "rollover: sent in the new window, old reservation freed, new one taken",
+    );
     await confirm();
     ok(
-        (await row(p8.id)).state === "failed" &&
-            (await paidCount(p8.requestId)) === 0,
-        "deadline: claim after the window ends -> failed, no Paid",
+        (await row(p8.id)).state === "confirmed" &&
+            (await paidCount(p8.requestId)) === 1 &&
+            (await reserved(A, day)) === old8 &&
+            (await reserved(A, day + 1n)) === 5n &&
+            (await pub.readContract({
+                address: acct,
+                abi: acctAbi,
+                functionName: "spentInWindow",
+                args: [usdc],
+            })) === 5n,
+        "rollover: paid once, counted in the new window only (DB and chain)",
     );
+
+    // 8a. The new window has no room: to approval, nothing sent, no reservation anywhere.
+    await setCap(100n, acct, 100n);
+    await confirm(); // the policy mirror too
+    const day2 = await windowIndex();
+    const mid2 = (day2 + 1n) * 86_400n;
+    await at(mid2 - 2n);
+    const old8a = await reserved(A, day2);
+    const q8 = await intake(55n);
+    await at(mid2 + 1n);
+    const f8 = await intake(46n);
+    await submitQueued(db, pub, o, log);
+    const a8 = await row(q8.id);
+    ok(
+        a8.state === "awaiting_approval" &&
+            a8.reason === "over_window_cap" &&
+            a8.windowIndex === null &&
+            a8.approvalExpiresAt !== null &&
+            a8.approvalDeadline !== null &&
+            !(await txOf(q8.id)) &&
+            (await jobOf(q8.id)).status === "done",
+        "full new window: to approval with over_window_cap, nothing sent",
+    );
+    ok(
+        (await reserved(A, day2)) === old8a &&
+            (await reserved(A, day2 + 1n)) === 46n &&
+            (await row(f8.id)).state === "submitted",
+        "full new window: old reservation freed, the new window holds only the payment that fits",
+    );
+    await confirm();
+    ok(
+        (await row(f8.id)).state === "confirmed" &&
+            (await paidCount(q8.requestId)) === 0,
+        "full new window: the held payment never paid",
+    );
+    await setCap(100n);
+    await confirm();
 
     // 8b. Reverted just before midnight, failed after it: the old window gets its amount back, the new one is
     // untouched and has its full cap from the first second.

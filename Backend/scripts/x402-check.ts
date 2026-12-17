@@ -92,6 +92,14 @@ for (let i = 0; ; i++) {
         await new Promise((r) => setTimeout(r, 100));
     }
 }
+// Next UTC midnight + 1 h, as the other checks: a run near midnight cannot cross a window by accident.
+{
+    const ts = (await pub.getBlock({ blockTag: "latest" })).timestamp;
+    await test.setNextBlockTimestamp({
+        timestamp: (ts / 86_400n + 1n) * 86_400n + 3600n,
+    });
+    await test.mine({ blocks: 1 });
+}
 const hd = (i: number) =>
     mnemonicToAccount(MNEMONIC, { addressIndex: i, nonceManager });
 
@@ -169,7 +177,7 @@ try {
     const swapTo = hd(6).address;
     const start = async (
         mode: Mode,
-        o: { payTo?: Address; price?: bigint } = {},
+        o: { payTo?: Address; price?: bigint; settler?: number } = {},
     ) => {
         const srv = await startX402Server({
             mode,
@@ -180,7 +188,7 @@ try {
             payTo: o.payTo ?? payTo,
             swapTo,
             price: o.price ?? PRICE,
-            settler: hd(7),
+            settler: hd(o.settler ?? 7),
         });
         servers.push(srv);
         return srv;
@@ -932,6 +940,71 @@ try {
         ),
         "a plain payment to the hot wallet is refused",
         "bad_request",
+    );
+
+    // Window rollover (D5 update): a top-up queued at 23:59:58 and sent after midnight is paid in the new window,
+    // its old reservation freed, once.
+    const reservedIn = async (w: bigint) =>
+        BigInt(
+            (
+                await db
+                    .select()
+                    .from(s.reservations)
+                    .where(
+                        and(
+                            eq(s.reservations.accountId, accRow.id),
+                            eq(s.reservations.token, U),
+                            eq(s.reservations.windowIndex, w),
+                        ),
+                    )
+            )[0]?.reserved ?? 0,
+        );
+    // Own settler: the reorg test above reverted a settle of hd(7), and its nonce manager is ahead of the chain.
+    const roll = await start("honest", { price: PRICE + 20n, settler: 9 });
+    await pause();
+    const day = (await chainTime()) / 86_400n;
+    const midnight = (day + 1n) * 86_400n;
+    await test.setNextBlockTimestamp({ timestamp: midnight - 2n });
+    await test.mine({ blocks: 1 });
+    const old = await reservedIn(day);
+    const roll1 = await payHttp(
+        db,
+        { ...d(), waitMs: 0 },
+        agent.id,
+        accRow.id,
+        {
+            url: roll.origin + "/roll",
+            maxPrice: 100_000n,
+            idempotencyKey: "roll",
+            purpose: "weather data for the report",
+        },
+        chainTime,
+    );
+    ok(
+        !roll1.paid &&
+            roll1.payment?.state === "queued" &&
+            roll1.payment.windowIndex === day &&
+            (await reservedIn(day)) === old + PRICE + 20n,
+        "rollover: top-up queued and reserved at 23:59:58",
+    );
+    await test.setNextBlockTimestamp({ timestamp: midnight + 1n });
+    await test.mine({ blocks: 1 });
+    resume();
+    const roll2 = await pay(roll.origin + "/roll", { key: "roll" });
+    const rollRow = (
+        await db
+            .select()
+            .from(s.paymentRequests)
+            .where(eq(s.paymentRequests.id, roll1.payment!.id))
+    )[0];
+    ok(
+        roll2.paid &&
+            roll.settled.length === 1 &&
+            rollRow.windowIndex === day + 1n &&
+            (await topUps(rollRow.id)) === 1 &&
+            (await reservedIn(day)) === old &&
+            (await reservedIn(day + 1n)) === PRICE + 20n,
+        "rollover: top-up paid in the new window, old reservation freed, paid once",
     );
 } finally {
     pumping = false;
