@@ -1,0 +1,1 @@
+CREATE INDEX "payment_requests_created_idx" ON "payment_requests" USING btree ("created_at","id");

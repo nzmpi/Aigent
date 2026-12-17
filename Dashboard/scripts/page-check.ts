@@ -5,8 +5,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 import type { Detail } from "../src/api.ts";
 import type { Payment } from "../src/usePayment.ts";
-import { A, api, ok, R, T } from "./fixture.ts";
+import { A, api, ok, pin, R, T } from "./fixture.ts";
 
+// The page pins the real USDC (VITE_USDC_ADDRESS): here it is the fixture token.
+pin(T);
 const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true },

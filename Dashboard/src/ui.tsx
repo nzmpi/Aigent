@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { usdcWarning } from "./policy.ts";
 
 export type Tone = "info" | "warn" | "danger" | "ok" | "neutral";
 const TONE: Record<Tone, string> = {
@@ -115,3 +116,101 @@ export function ago(iso: string) {
             ? `${Math.floor(m / 60)} h ago`
             : `${Math.floor(m / 1440)} days ago`;
 }
+
+export const Message = ({
+    tone,
+    title,
+    retry,
+}: {
+    tone: "ok" | "danger";
+    title: string;
+    retry?: () => void;
+}) => (
+    <section
+        role={tone === "danger" ? "alert" : undefined}
+        className="card flex min-h-55 w-full flex-col items-center justify-center gap-3 p-6 text-center"
+    >
+        <svg
+            width="44"
+            height="44"
+            viewBox="0 0 44 44"
+            fill="none"
+            strokeWidth="3"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className={tone === "ok" ? "stroke-ok" : "stroke-danger"}
+            aria-hidden="true"
+        >
+            <circle
+                cx="22"
+                cy="22"
+                r="21"
+                stroke="none"
+                className={tone === "ok" ? "fill-ok-bg" : "fill-danger-bg"}
+            />
+            <path
+                d={tone === "ok" ? "M14 23l6 6 10-12" : "M22 13v11M22 30v.5"}
+            />
+        </svg>
+        <h2 className="text-lg font-bold">{title}</h2>
+        {retry && (
+            <button className="btn btn-ghost" onClick={retry}>
+                Retry
+            </button>
+        )}
+    </section>
+);
+
+/** "1-25 of 1,284" with previous and next buttons, for a paged list. */
+export function Pager({
+    page,
+    size,
+    shown,
+    total,
+    go,
+}: {
+    page: number;
+    size: number;
+    shown: number;
+    total: number;
+    go: (page: number) => void;
+}) {
+    const from = shown ? page * size + 1 : 0;
+    return (
+        <nav
+            aria-label="Pages"
+            className="mt-3 flex items-center justify-between gap-3 text-[13px] text-muted tabular-nums"
+        >
+            <span>
+                {shown ? `${from}\u2013${from + shown - 1}` : 0} of{" "}
+                {total.toLocaleString("en")}
+            </span>
+            <span className="flex gap-1.5">
+                <button
+                    className="btn btn-ghost px-0"
+                    aria-label="Previous page"
+                    disabled={page === 0}
+                    onClick={() => go(page - 1)}
+                >
+                    {"\u2039"}
+                </button>
+                <button
+                    className="btn btn-ghost px-0"
+                    aria-label="Next page"
+                    disabled={(page + 1) * size >= total}
+                    onClick={() => go(page + 1)}
+                >
+                    {"\u203a"}
+                </button>
+            </span>
+        </nav>
+    );
+}
+
+/** Shown on every view while the pinned USDC address is missing or wrong: nothing then counts as USDC. */
+export const UsdcBanner = ({ problem }: { problem?: "missing" | "invalid" }) =>
+    problem ? (
+        <div className="mb-5">
+            <Banner tone="warn">{usdcWarning(problem)}</Banner>
+        </div>
+    ) : null;

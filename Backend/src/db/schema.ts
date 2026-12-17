@@ -175,6 +175,8 @@ export const paymentRequests = pgTable(
             t.idempotencyKey,
         ),
         index("payment_requests_state_idx").on(t.state),
+        // The dashboard's payment list: newest first.
+        index("payment_requests_created_idx").on(t.createdAt, t.id),
         check(
             "payment_requests_state_chk",
             sql`${t.state} in ('received','queued','awaiting_approval','rejected','expired','submitted','included','confirmed','failed')`,

@@ -206,7 +206,9 @@ writeFileSync(
 );
 console.log("demo ready. Secrets are in Backend/.demo.env (gitignored).");
 console.log(`account   ${account}`);
-console.log(`usdc      ${dep.usdc}`);
+console.log(
+    `usdc      ${dep.usdc}   (VITE_USDC_ADDRESS for the Dashboard, then restart it)`,
+);
 console.log(`allowlisted recipients: ${hd(2).address} ${hd(3).address}`);
 console.log("caps: 100 USDC per payment, 500 USDC per 24 h; balance 1000 USDC");
 console.log(
