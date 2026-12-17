@@ -5,3 +5,4 @@ PLAN.md
 node_modules/
 dist/
 .demo.env
+eval-out/

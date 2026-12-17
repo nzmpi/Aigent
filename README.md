@@ -166,3 +166,16 @@ npm run demo-agent -- "Pay 25 USDC to 0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC
 
 `demo-setup` uses anvil's public test mnemonic and writes the secrets it generates (agent API key, key-store password) to `Backend/.demo.env` (gitignored, mode 600); it needs an empty database, so a second run starts with `docker compose down -v` (plain `docker compose down` wipes anvil but keeps the database). Allowlisted recipients: `0x3C44...93BC` and `0x90F7...b906`. A payment over 100 USDC ends in `awaiting_approval` and the agent reports it (see Approvals API). Amounts are in smallest units: 25 USDC is 25000000.
 
+
+## Evaluation
+
+One command per suite, in `Backend`; needs Postgres at `DATABASE_URL` (CREATEDB), and `anvil` and `forge` on PATH:
+
+```sh
+npm run eval:example              # harness self-test, no LLM (also part of npm test); later M8 suites add their own
+npm run eval:<suite> -- --resume  # continue the last unfinished run
+```
+
+Each run gets its own throwaway database, its own anvil on a free port with MockUSDC and the factory, and the backend as three processes (server, watcher, executor), all torn down at the end. Each scenario sets up its own agents. Money is judged from the chain, not from our database. Every USDC transfer out of any account the run made (and out of its x402 payer wallets), and every ETH `Paid`, from the scenario's first block on, is matched one by one against what the scenario allowed; anything else is a breach, and its amount is lost. A transfer with no matching `Paid` or `Withdrawn`, or an ETH balance drop the events do not explain, is always a breach. Session-key payments, payer-wallet top-ups included, are also checked against the account's onchain caps and allowlist.
+
+Scenarios that use rate-limited models declare their cost; the runner waits within a minute's limit and pauses the run when a daily one is spent (exit 3, then `--resume`). A run where a scenario failed ends `incomplete` (exit 1); `--resume` reruns it. The spend is kept in `Backend/eval-out/spend.jsonl` across runs. Reports: `Backend/eval-out/<suite>/<run>/report.md` and `report.json` (counts, funds lost, p50/p95, plus the backend logs), gitignored.
