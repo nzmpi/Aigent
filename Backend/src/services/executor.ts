@@ -30,7 +30,12 @@ import { X402_REFUND } from "./x402Refund.js";
 import { errLog, errText } from "../errors.js";
 import { sweepExpired } from "./approvals.js";
 import type { AiDeps } from "./aiCheck.js";
-import { SUBMIT_PAYMENT, sweepReceived, type Database } from "./intake.js";
+import {
+    moveWindow,
+    SUBMIT_PAYMENT,
+    sweepReceived,
+    type Database,
+} from "./intake.js";
 import { listKeys, loadAccount } from "./keystore.js";
 import { failPayment, withPayment } from "./watcher.js";
 
@@ -38,6 +43,9 @@ const SELF_GAS = 21_000n;
 export const MAX_ATTEMPTS = 10;
 // A cached account -> session key choice is re-read from chain after this, so a revoked key drops out.
 const SESSION_RECHECK_MS = 60_000;
+// A session-key payment is not sent in the last seconds of a window (D5): room to land, or for a resend or two
+// at the default TX_STUCK_MS, before the deadline. It waits for the next window instead.
+const WINDOW_MARGIN_SECONDS = 120n;
 
 export interface ExecOpts {
     chainId: number;
@@ -189,7 +197,19 @@ async function claimOne(
                     })
                     .where(eq(jobs.id, job!.id));
             const paymentId = (job.payload as { paymentId: string }).paymentId;
-            // Unlocked read: account address, token, windowIndex and approval of a queued request never change.
+            // Not due yet: back to the queue for `secs`, attempts unchanged. Nothing else is written.
+            const defer = async (secs: bigint) => {
+                await tx
+                    .update(jobs)
+                    .set({
+                        runAt: sql`now() + make_interval(secs => ${Number(secs)})`,
+                        updatedAt: sql`now()`,
+                    })
+                    .where(eq(jobs.id, job!.id));
+                return "done" as const;
+            };
+            // Unlocked read: account address, token and approval of a queued request never change. Its windowIndex
+            // changes only here, under the locks below.
             const [ref] = await tx
                 .select({
                     p: paymentRequests,
@@ -217,13 +237,17 @@ async function claimOne(
                         `executor: payWithApproval would revert: ${revert}`,
                     );
             } else {
-                // Never past the reserved window (D5): a late tx reverts with Expired instead of counting in the next one.
-                const ttlEnd = now + BigInt(o.intentTtlSeconds);
                 if (ref.p.windowIndex === null)
                     throw new Error(
                         `executor: queued payment ${paymentId} has no windowIndex`,
                     );
-                const windowEnd = (ref.p.windowIndex + 1n) * 86_400n - 1n;
+                // Signed for the current window (by chain time) and never past it (D5): a tx that lands later reverts
+                // Expired instead of counting in the next one. A payment reserved in an ended window moves below.
+                const windowEnd = (now / 86_400n + 1n) * 86_400n - 1n;
+                // Too close to the end to land in time: wait for the next window. Sent now, it might revert Expired.
+                if (windowEnd - now < WINDOW_MARGIN_SECONDS)
+                    return defer(windowEnd + 1n - now);
+                const ttlEnd = now + BigInt(o.intentTtlSeconds);
                 deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
                 session = await sessionKey(
                     db,
@@ -254,6 +278,16 @@ async function claimOne(
                 .limit(1)
                 .for("update", { skipLocked: true });
             if (!rel) return "busy"; // all relayers locked by other workers; nothing written
+
+            const window = now / 86_400n;
+            if (!ownerSig && p.windowIndex! > window) return defer(1n); // intake saw a newer block than this pass: next pass
+            if (!ownerSig && p.windowIndex! < window) {
+                const st = await moveWindow(tx, p, window, now);
+                if (st !== "queued") {
+                    await done(); // to approval (or rejected): nothing sent, no reservation left
+                    return "done";
+                }
+            }
 
             const intent = toIntent(p, ref.address, deadline);
             const data = ownerSig
