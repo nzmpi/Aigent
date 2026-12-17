@@ -5,6 +5,7 @@ import {
     usePayments,
     type PaymentRow,
 } from "./api.ts";
+import { tokenInfo } from "./chain.ts";
 import { briefAmount, plain, short } from "./intent.ts";
 import {
     FILTERS,
@@ -40,7 +41,9 @@ export function Row({ p, needed }: { p: PaymentRow; needed: number | null }) {
         tone: "neutral" as const,
     };
     const n = note(p, needed, null, plain);
-    const symbol = plain(p.symbol ?? "units").slice(0, 12);
+    // Only the pinned USDC and ETH have a name and a scale; the backend's say counts for nothing.
+    const info = tokenInfo(p.token);
+    const symbol = info?.symbol ?? "units";
     return (
         <div
             role="row"
@@ -60,7 +63,7 @@ export function Row({ p, needed }: { p: PaymentRow; needed: number | null }) {
                 role="cell"
                 className="text-right font-semibold whitespace-nowrap tabular-nums"
             >
-                {briefAmount(p.amount, p.decimals)} {symbol}
+                {briefAmount(p.amount, info?.decimals)} {symbol}
             </span>
             <span role="cell" className="min-w-0">
                 <span className="font-mono text-[13px]" title={p.recipient}>

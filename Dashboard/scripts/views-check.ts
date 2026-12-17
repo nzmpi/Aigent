@@ -19,7 +19,7 @@ import {
     MAX_UINT128,
 } from "../src/policy.ts";
 import { viewOf } from "../src/route.ts";
-import { ok } from "./fixture.ts";
+import { ok, pin } from "./fixture.ts";
 
 // Limits the owner types: exact decimal text to smallest units.
 ok(parseCap("12.5", 6) === 12_500_000n, "cap: 12.5 USDC");
@@ -226,6 +226,8 @@ ok(
 );
 
 // Agent and chain text stays text.
+// The real USDC the page pins is the fixture token here.
+pin("0x" + "b2".repeat(20));
 const vite = await createServer({
     server: { middlewareMode: true, hmr: false, ws: false },
     optimizeDeps: { noDiscovery: true },
@@ -263,7 +265,7 @@ try {
             },
         ],
     };
-    const { Token } = (await load(
+    const { Token, Panel } = (await load(
         "Agents.tsx",
     )) as typeof import("../src/Agents.tsx");
     const { OwnerTxMachine } = (await load(
@@ -361,8 +363,10 @@ try {
             p: {
                 ...pay,
                 state: "weird" as never,
-                symbol: undefined,
-                decimals: undefined,
+                token: "0x" + "d5".repeat(20),
+                // What a lying backend says: it counts for nothing.
+                symbol: "USDC",
+                decimals: 6,
             },
             needed: 3,
         }),
@@ -421,7 +425,7 @@ try {
             real.includes(`>${full(REAL)}<`) &&
             fake.includes(`>${full(FAKE)}<`) &&
             !fake.includes(full(REAL)) &&
-            fake.includes(`aria-label="USDC ${full(FAKE)}"`),
+            fake.includes(`aria-label="units ${full(FAKE)}"`),
         "token: the whole address shows, so a look-alike with the same symbol, decimals and ends is a different one",
     );
     ok(
@@ -438,6 +442,57 @@ try {
             tokenHtml(REAL, undefined, false).includes("Not allowed"),
         "token: 'Not allowed' is the chain's answer, the backend's only while there is none",
     );
+
+    // Hidden, the Agents panel asks neither the wallet nor the backend; shown, all of it runs.
+    {
+        const wallet = {
+            address: ("0x" + "e5".repeat(20)) as `0x${string}`,
+            chainId: 31337,
+            provider: {},
+        } as unknown as import("../src/wallet.ts").Wallet;
+        const reads = (active: boolean) => {
+            const q = new QueryClient();
+            const rec = "0x" + "c3".repeat(20);
+            q.setQueryData(["owns", acct.address, wallet.address], true);
+            q.setQueryData(["recipients", acct.address], {
+                recipients: [{ token: acct.tokens[0].token, recipient: rec }],
+            });
+            renderToStaticMarkup(
+                h(
+                    QueryClientProvider,
+                    { client: q },
+                    h(Panel, {
+                        a: acct,
+                        active,
+                        wallet,
+                        tx: stub as never,
+                        now: NOW,
+                        resetIn: null,
+                    }),
+                ),
+            );
+            return q
+                .getQueryCache()
+                .getAll()
+                .map((x) => [
+                    x.queryKey[0] as string,
+                    (x.options as { enabled?: boolean }).enabled,
+                ]);
+        };
+        const kinds = (l: unknown[][]) =>
+            [...new Set(l.map((x) => x[0]))].sort().join();
+        const off = reads(false);
+        const on = reads(true);
+        ok(
+            kinds(off) === "allowed,key,owns,policy,recipients" &&
+                off.every((x) => x[1] === false),
+            "hidden: the panel's wallet and backend reads (policy, allowlist entries, keys, owner, recipients) are all off",
+        );
+        ok(
+            kinds(on) === kinds(off) && on.every((x) => x[1] === true),
+            "shown: every one of them runs",
+        );
+    }
 
     // One owner transaction at a time, and its step stays until the next one starts.
     {

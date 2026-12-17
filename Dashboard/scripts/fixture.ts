@@ -40,3 +40,13 @@ export const api = () => ({
         deadline: "1800000000",
     },
 });
+// The page reads its pinned USDC address (VITE_USDC_ADDRESS) from the environment when Vite loads it.
+const env = (
+    globalThis as unknown as {
+        process: { env: Record<string, string | undefined> };
+    }
+).process.env;
+export const pin = (v?: string) => {
+    if (v === undefined) delete env.VITE_USDC_ADDRESS;
+    else env.VITE_USDC_ADDRESS = v;
+};

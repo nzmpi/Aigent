@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { usdcWarning } from "./policy.ts";
 
 export type Tone = "info" | "warn" | "danger" | "ok" | "neutral";
 const TONE: Record<Tone, string> = {
@@ -205,3 +206,11 @@ export function Pager({
         </nav>
     );
 }
+
+/** Shown on every view while the pinned USDC address is missing or wrong: nothing then counts as USDC. */
+export const UsdcBanner = ({ problem }: { problem?: "missing" | "invalid" }) =>
+    problem ? (
+        <div className="mb-5">
+            <Banner tone="warn">{usdcWarning(problem)}</Banner>
+        </div>
+    ) : null;

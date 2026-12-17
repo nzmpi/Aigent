@@ -17,9 +17,21 @@ import {
 } from "viem/actions";
 import { anvil } from "viem/chains";
 import { deadlineOk, typedData, type Intent } from "./intent.ts";
+import { infoOf, pinUsdc } from "./policy.ts";
 
 /** The only chain the page signs for. Fixed here: the backend must not choose it. */
 export const CHAIN = anvil;
+
+/**
+ * The real USDC, pinned like the chain: the owner's setting in Dashboard/.env (or the shell), never the backend's say.
+ * `import.meta.env` is Vite's; plain node (the checks) has none.
+ */
+export const USDC = pinUsdc(
+    (import.meta as { env?: Record<string, string | undefined> }).env
+        ?.VITE_USDC_ADDRESS,
+);
+/** The symbol and scale of a token for the screen: only ETH and the pinned USDC are known. */
+export const tokenInfo = (token: string) => infoOf(token, USDC.address);
 
 const ACCOUNT_ABI = parseAbi([
     "struct RecipientUpdate { address token; address recipient; bool allowed; }",

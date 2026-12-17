@@ -1,8 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { useRef } from "react";
 import { useApproval, type Row } from "./api.ts";
-import { CHAIN, readChain } from "./chain.ts";
-import { checkIntent, formatAmount, plain, type Intent } from "./intent.ts";
+import { CHAIN, readChain, tokenInfo } from "./chain.ts";
+import { checkIntent, formatAmount, type Intent } from "./intent.ts";
 import { judge } from "./judge.ts";
 import type { Wallet } from "./wallet.ts";
 
@@ -28,8 +28,10 @@ export function usePayment(row: Row | undefined, id?: string, wallet?: Wallet) {
     const c = chain.isError ? undefined : chain.data;
     const v = d && judge(d, checked, c, chain.isError, wallet?.address);
 
-    const decimals = c?.decimals ?? d?.decimals;
-    const symbol = plain(c?.symbol ?? d?.symbol ?? "units").slice(0, 12);
+    // Only the pinned USDC and ETH have a name and a scale: not the backend, not the token's own answers.
+    const info = d && tokenInfo(d.token);
+    const decimals = info?.decimals;
+    const symbol = info?.symbol ?? "units";
     return {
         query,
         chain: c,

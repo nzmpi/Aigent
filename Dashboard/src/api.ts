@@ -174,14 +174,14 @@ export const useAgents = (page: number, active = true) =>
         refetchInterval: 5_000,
         placeholderData: keepPreviousData,
     });
-export const useRecipients = (address?: string) =>
+export const useRecipients = (address?: string, active = true) =>
     useQuery({
         queryKey: ["recipients", address],
         queryFn: () =>
             request<{ recipients: { token: string; recipient: string }[] }>(
                 `/api/agents/${address}/recipients`,
             ),
-        enabled: !!address,
+        enabled: !!address && active,
         refetchInterval: 5_000,
     });
 export const usePayments = (filter: string, q: string, page: number) =>

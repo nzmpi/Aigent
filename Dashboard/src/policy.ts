@@ -158,3 +158,40 @@ export function capHint(
 /** The whole address, checksummed, for the owner to compare. Text that is no address stays as it is. */
 export const fullAddress = (a: string) =>
     isAddress(a, { strict: false }) ? getAddress(a) : a;
+
+/**
+ * The real USDC address, from the owner's own setting (VITE_USDC_ADDRESS), never from the backend. Lower case, or no
+ * address and the reason: unset, or not an address (a mixed-case one must have a valid checksum, and zero is none).
+ */
+export function pinUsdc(raw: unknown): {
+    address?: Address;
+    problem?: "missing" | "invalid";
+} {
+    const t = typeof raw === "string" ? raw.trim() : "";
+    if (!t) return { problem: "missing" };
+    if (!isAddress(t) || /^0x0{40}$/i.test(t)) return { problem: "invalid" };
+    return { address: t.toLowerCase() as Address };
+}
+
+/**
+ * What a token is called and how it scales: ETH (the zero address, by the protocol) and the pinned USDC only. Any
+ * other token, also one that calls itself USDC or has 6 decimals, is unknown: the page never takes it from the backend
+ * or from the token's own answers. With no pin, nothing is USDC.
+ */
+export function infoOf(
+    token: string,
+    usdc: string | undefined,
+): { symbol: string; decimals: number } | undefined {
+    const t = token.toLowerCase();
+    if (t === zeroAddress) return { symbol: "ETH", decimals: 18 };
+    if (usdc && t === usdc.toLowerCase())
+        return { symbol: "USDC", decimals: 6 };
+    return undefined;
+}
+
+export const usdcWarning = (problem?: "missing" | "invalid") =>
+    problem === "missing"
+        ? "VITE_USDC_ADDRESS is not set: USDC can't be checked. See README."
+        : problem === "invalid"
+          ? "VITE_USDC_ADDRESS is not a valid address: USDC can't be checked. See README."
+          : null;

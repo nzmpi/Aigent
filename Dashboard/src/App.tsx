@@ -4,7 +4,7 @@ import { Payments } from "./Payments.tsx";
 import { useView, VIEWS } from "./route.ts";
 import type { EIP1193Provider } from "viem";
 import { ApiError, useApproval, useApprovals, type Row } from "./api.ts";
-import { CHAIN } from "./chain.ts";
+import { CHAIN, tokenInfo, USDC } from "./chain.ts";
 import { briefAmount, plain, short } from "./intent.ts";
 import { progress } from "./judge.ts";
 import type { Tx } from "./Allowlist.tsx";
@@ -15,6 +15,7 @@ import {
     Dot,
     Message,
     timeColor,
+    UsdcBanner,
     useSecondsLeft,
 } from "./ui.tsx";
 import { usePayment } from "./usePayment.ts";
@@ -23,8 +24,9 @@ import { useWallet } from "./wallet.ts";
 const AVATARS = ["bg-info", "bg-warn", "bg-[#c4b5fd]", "bg-[#6b7280]"];
 const avatar = (name: string) =>
     AVATARS[[...name].reduce((n, c) => n + c.codePointAt(0)!, 0) % 4];
+// Name and scale only from the pinned USDC and ETH, never from the backend.
 const rowAmount = (r: Row) =>
-    `${briefAmount(r.amount, r.decimals)} ${plain(r.symbol ?? "units").slice(0, 12)}`;
+    `${briefAmount(r.amount, tokenInfo(r.token)?.decimals)} ${tokenInfo(r.token)?.symbol ?? "units"}`;
 
 function QueueItem({
     r,
@@ -321,6 +323,7 @@ export default function App() {
 
             <main className="mx-auto max-w-310 px-4 pt-7 pb-12 sm:px-6">
                 {/* Stays mounted when hidden: what the owner started here goes on while another view is open. */}
+                <UsdcBanner problem={USDC.problem} />
                 <div hidden={view !== "approvals"}>
                     {banner && (
                         <div className="mb-5">

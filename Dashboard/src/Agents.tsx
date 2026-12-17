@@ -12,6 +12,7 @@ import {
 } from "./api.ts";
 import {
     CHAIN,
+    tokenInfo,
     isAllowedFor,
     ownsAccount,
     readKeyExpiry,
@@ -40,6 +41,14 @@ import type { Wallet } from "./wallet.ts";
 const AVATARS = ["bg-info", "bg-warn", "bg-[#c4b5fd]", "bg-[#6b7280]"];
 const avatar = (name: string) =>
     AVATARS[[...name].reduce((n, c) => n + c.codePointAt(0)!, 0) % 4];
+
+// Symbol and scale only from the pinned USDC and ETH, never from what the backend or the token says.
+const norm = (t: AgentToken): AgentToken => ({
+    ...t,
+    symbol: tokenInfo(t.token)?.symbol,
+    decimals: tokenInfo(t.token)?.decimals,
+});
+const sortTokens = (ts: AgentToken[]) => ts.map(norm).sort(byToken);
 
 const amountOf = (raw: string | null, t: AgentToken) =>
     raw === null
@@ -79,7 +88,7 @@ export function Card({
     dup?: boolean;
 }) {
     const name = plain(a.agent);
-    const t = [...a.tokens].sort(byToken)[0];
+    const t = sortTokens(a.tokens)[0];
     const cap = t && uint(t.max_per_window);
     const per = t && uint(t.max_per_payment);
     const spent = t?.spent_in_window == null ? null : uint(t.spent_in_window);
@@ -218,7 +227,8 @@ function Failed({
 
 export function Token({
     a,
-    t,
+    t: raw,
+    active = true,
     wallet,
     owner,
     tx,
@@ -229,6 +239,7 @@ export function Token({
 }: {
     a: AgentAccount;
     t: AgentToken;
+    active?: boolean; // the Agents view is shown: only then do the reads run
     wallet?: Wallet;
     owner: boolean;
     tx: OwnerTx;
@@ -237,6 +248,7 @@ export function Token({
     remember: (key: string) => void;
     resetIn: number | null;
 }) {
+    const t = norm(raw);
     const account = a.address as Address;
     const token = t.token as Address;
     const ready = !!wallet && wallet.chainId === CHAIN.id && owner;
@@ -249,7 +261,7 @@ export function Token({
     const chain = useQuery({
         queryKey: ["policy", account, token, wallet?.address],
         queryFn: () => readPolicy(wallet!.provider, account, token),
-        enabled: ready,
+        enabled: ready && active,
         refetchInterval: 5_000,
     });
     const c = chain.isError ? undefined : chain.data;
@@ -323,7 +335,7 @@ export function Token({
             queryKey: ["allowed", account, token, r, wallet?.address],
             queryFn: () =>
                 isAllowedFor(wallet!.provider, account, token, r as Address),
-            enabled: ready,
+            enabled: ready && active,
             refetchInterval: 5_000,
         })),
     });
@@ -551,14 +563,16 @@ export function Token({
     );
 }
 
-function Keys({
+export function Keys({
     a,
+    active = true,
     wallet,
     owner,
     tx,
     now,
 }: {
     a: AgentAccount;
+    active?: boolean;
     wallet?: Wallet;
     owner: boolean;
     tx: OwnerTx;
@@ -574,7 +588,7 @@ function Keys({
             queryKey: ["key", account, k.key, wallet?.address],
             queryFn: () =>
                 readKeyExpiry(wallet!.provider, account, k.key as Address),
-            enabled: ready,
+            enabled: ready && active,
             refetchInterval: 5_000,
         })),
     });
@@ -702,14 +716,16 @@ function Keys({
     );
 }
 
-function Panel({
+export function Panel({
     a,
+    active = true,
     wallet,
     tx,
     now,
     resetIn,
 }: {
     a: AgentAccount;
+    active?: boolean; // this view is shown: hidden, it makes no wallet or backend call
     wallet?: Wallet;
     tx: OwnerTx;
     now: bigint;
@@ -724,11 +740,11 @@ function Panel({
                 wallet!.address,
                 a.address as Address,
             ),
-        enabled: rightChain,
+        enabled: rightChain && active,
         refetchInterval: 5_000,
     });
     const owner = !!owns.data;
-    const recs = useRecipients(a.address);
+    const recs = useRecipients(a.address, active);
     const [added, setAdded] = useState<Set<string>>(new Set());
     const banner = !wallet
         ? "Connect the owner wallet to change limits"
@@ -754,24 +770,23 @@ function Panel({
             </div>
             {banner && <Banner tone="warn">{banner}</Banner>}
             {a.tokens.length ? (
-                [...a.tokens]
-                    .sort(byToken)
-                    .map((t) => (
-                        <Token
-                            key={t.token}
-                            a={a}
-                            t={t}
-                            wallet={wallet}
-                            owner={owner}
-                            tx={tx}
-                            recipients={(recs.data?.recipients ?? [])
-                                .filter((r) => r.token === t.token)
-                                .map((r) => r.recipient)}
-                            added={added}
-                            remember={(k) => setAdded((s) => new Set(s).add(k))}
-                            resetIn={resetIn}
-                        />
-                    ))
+                sortTokens(a.tokens).map((t) => (
+                    <Token
+                        key={t.token}
+                        a={a}
+                        t={t}
+                        active={active}
+                        wallet={wallet}
+                        owner={owner}
+                        tx={tx}
+                        recipients={(recs.data?.recipients ?? [])
+                            .filter((r) => r.token === t.token)
+                            .map((r) => r.recipient)}
+                        added={added}
+                        remember={(k) => setAdded((s) => new Set(s).add(k))}
+                        resetIn={resetIn}
+                    />
+                ))
             ) : (
                 <p className="text-[13px] text-muted">
                     No policy set for any token yet.
@@ -782,7 +797,14 @@ function Panel({
                     Can't load the allowlist.
                 </p>
             )}
-            <Keys a={a} wallet={wallet} owner={owner} tx={tx} now={now} />
+            <Keys
+                a={a}
+                active={active}
+                wallet={wallet}
+                owner={owner}
+                tx={tx}
+                now={now}
+            />
             <p className="text-xs text-muted">
                 Changes are owner transactions.
             </p>
@@ -897,6 +919,7 @@ export function Agents({
                             <Panel
                                 key={sel.id}
                                 a={sel}
+                                active={active}
                                 wallet={wallet}
                                 tx={tx}
                                 now={now}
