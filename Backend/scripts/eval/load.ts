@@ -475,9 +475,9 @@ export const loadEnv = async (runDir: string) => ({
     close: async () => {},
 });
 
-// Sizes: the ramp finds where inclusion starts to lag, the steady phase holds a rate the stack should carry,
-// and the burst (one request from each of the 1,000 agents) shows the drain rate at full queue. About 2,700
-// requests, under 10 minutes per config with setup on a laptop-class machine.
+// Sizes: the ramp and the steady phase stay below one executor's drain rate (about 90/s), so they show the
+// latency of an unsaturated stack; the burst (one request from each of the 1,000 agents) fills the queue and
+// shows the drain rate. 2,650 requests; about 2.5 minutes per config with setup, so the 3 configs fit in 8.
 export const SHAPE: Shape = {
     agents: 1000,
     rampS: 30,
