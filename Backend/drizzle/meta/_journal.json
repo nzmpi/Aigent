@@ -85,6 +85,13 @@
       "when": 1797464786407,
       "tag": "0011_payments_created_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1797600191883,
+      "tag": "0012_owner_reject_idx",
+      "breakpoints": true
     }
   ]
 }

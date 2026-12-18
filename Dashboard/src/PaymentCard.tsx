@@ -38,6 +38,10 @@ const WHY: Record<string, string> = {
     ai_flagged: "The AI check flagged it",
     ai_unavailable: "The AI check failed, timed out or was out of quota",
     repeat_payment: "Same payment by this agent in the last 10 minutes",
+    recent_owner_reject:
+        "You rejected a payment by this agent to this recipient in this token in the last 24 hours",
+    pending_approval:
+        "Another payment by this agent to this recipient in this token waits for your approval",
 };
 function Countdown({ d }: { d: Detail }) {
     const left = useSecondsLeft(d.expires_at);
