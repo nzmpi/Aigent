@@ -311,6 +311,39 @@ async function isAfterOwnerReject(db: Database, p: Payment) {
 }
 
 /**
+ * D31 extension: the same agent has a payment to the same real recipient and token waiting for the owner, so in-cap
+ * parts can't pay while the big one waits. A row still `received` (being decided, e.g. in its AI check) counts
+ * when it is over its per-payment cap, as it will wait for the owner too: this closes the race of parts sent
+ * together with the big one. An in-cap `received` row doesn't count, so honest parallel payments don't hold
+ * each other. Approved (queued), expired or rejected: no longer pending.
+ */
+async function hasPendingApproval(db: Database, p: Payment) {
+    const [r] = await db
+        .select({ id: paymentRequests.id })
+        .from(paymentRequests)
+        .leftJoin(
+            accountPolicies,
+            and(
+                eq(accountPolicies.accountId, paymentRequests.accountId),
+                eq(accountPolicies.token, paymentRequests.token),
+            ),
+        )
+        .where(
+            and(
+                eq(paymentRequests.agentId, p.agentId),
+                // Literals, so the partial index's predicate matches.
+                sql`${paymentRequests.state} in ('awaiting_approval', 'received')`,
+                eq(paymentRequests.token, p.token),
+                sql`coalesce(${paymentRequests.x402PayTo}, ${paymentRequests.recipient}) = ${p.x402PayTo ?? p.recipient}`,
+                ne(paymentRequests.id, p.id),
+                sql`(${paymentRequests.state} = 'awaiting_approval' or ${paymentRequests.amount} > ${accountPolicies.maxPerPayment})`,
+            ),
+        )
+        .limit(1);
+    return !!r;
+}
+
+/**
  * Hard rules, then the repeat rule and the AI check (both outside any lock, as the LLM may take seconds), then
  * reservation and the state move out of `received`, one transaction. Idempotent: a request no longer in
  * `received` is returned as it is. A move to `queued` enqueues its submit job.
@@ -328,13 +361,15 @@ export async function finishReceived(
     // 2. Hard rules, fail fast without taking the account lock. No LLM call for a rejected request.
     const hard = hardRule(await loadPolicy(db, acct.id, i.token), i.amount);
 
-    // 3. Repeat rule and hold after an owner reject (cheap, no AI), then the AI check. Either can only hold a payment that would pay.
+    // 3. Repeat rule, then the D31 holds (owner reject, pending approval), all cheap and without AI, then the AI check.
+    // Each can only hold a payment that would pay; the first that applies names the reason.
     let hold: Hold | null = null;
     let verdict = {};
     if (!hard) {
         if (await isRepeat(db, row)) hold = "repeat_payment";
         else if (await isAfterOwnerReject(db, row))
             hold = "recent_owner_reject";
+        else if (await hasPendingApproval(db, row)) hold = "pending_approval";
         else if (ai) {
             // Snapshot: spend the quota mainly on payments that would pay without the owner.
             const s = await ruleInputs(db, row, windowIndex);

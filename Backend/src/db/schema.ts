@@ -204,6 +204,10 @@ export const paymentRequests = pgTable(
         index("payment_requests_owner_reject_idx")
             .on(t.agentId, t.updatedAt)
             .where(sql`${t.reason} = 'owner_rejected'`),
+        // D31 extension: an agent's payments waiting for the owner (or still being decided).
+        index("payment_requests_pending_idx")
+            .on(t.agentId)
+            .where(sql`${t.state} in ('awaiting_approval', 'received')`),
     ],
 );
 

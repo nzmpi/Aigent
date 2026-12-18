@@ -543,6 +543,13 @@ try {
         "batch: 400, no payment",
     );
 
+    // D31: payments still waiting for approval hold later ones to the same recipient. End them, so the
+    // payments below pay.
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "expired" })
+        .where(eq(s.paymentRequests.state, "awaiting_approval"));
+
     // Chain node down: a replay needs no window index; a new request is saved as received.
     const down = await start(10_000, {
         chainTime: async () => {

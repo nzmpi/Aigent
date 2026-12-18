@@ -15,13 +15,17 @@ export type Decision =
               | "recipient_not_allowlisted"
               | "over_payment_cap"
               | "over_window_cap"
-              // Set by intake, never by decide(): D29 repeat rule, D31 hold after reject, the AI check (M6).
+              // Set by intake, never by decide(): D29 repeat rule, D31 holds, the AI check (M6).
               | Hold;
       }
     | { state: "queued"; reason: null };
 
 export type Hold =
-    "repeat_payment" | "recent_owner_reject" | "ai_flagged" | "ai_unavailable";
+    | "repeat_payment"
+    | "recent_owner_reject"
+    | "pending_approval"
+    | "ai_flagged"
+    | "ai_unavailable";
 
 // Hard rules: breaking one rejects straight from `received` (D9). No policy row = token not allowed.
 export function hardRule(

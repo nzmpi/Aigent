@@ -150,12 +150,20 @@ try {
         purpose: "dataset storage",
         ...o,
     });
+    // D31: a payment waiting for approval holds the agent's later ones to its recipient before the AI runs.
+    // These tests are about the AI: end the earlier waits first.
+    const endWaits = () =>
+        db
+            .update(s.paymentRequests)
+            .set({ state: "expired" })
+            .where(eq(s.paymentRequests.state, "awaiting_approval"));
     const pay = async (
         o: Partial<PaymentInput> = {},
         ai: AiDeps | null = deps(), // null: no AI configured
         who = a1,
     ) => {
         seen = [];
+        await endWaits();
         return intakePayment(db, req(o, who), NOW, ai ?? undefined);
     };
     const set = (g: string, c: string) => {
@@ -575,6 +583,7 @@ try {
         })
         .returning();
     seen = [];
+    await endWaits();
     await sweepReceived(db, NOW, 0, deps());
     const [swept] = await db
         .select()
@@ -612,6 +621,7 @@ try {
         })),
     );
     seen = [];
+    await endWaits();
     await sweepReceived(db, NOW, 0, deps());
     const [after] = await db
         .select()

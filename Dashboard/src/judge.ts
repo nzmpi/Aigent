@@ -47,6 +47,7 @@ export function reasonChip(d: Detail, i: Intent | null) {
     if (d.reason === "ai_unavailable") return "AI check failed";
     if (d.reason === "repeat_payment") return "Repeat payment";
     if (d.reason === "recent_owner_reject") return "After your reject";
+    if (d.reason === "pending_approval") return "Another one pending";
     const cap = uint(d.max_per_payment);
     if (d.reason !== "over_payment_cap" || !cap || !i) return "Needs approval";
     const tenths = (i.amount * 10n) / cap;

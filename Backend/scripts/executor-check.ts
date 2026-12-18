@@ -645,6 +645,11 @@ try {
             (await paidCount(q8.requestId)) === 0,
         "full new window: the held payment never paid",
     );
+    // While it waits, D31 holds this agent's later payments to the same recipient: let it expire.
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "expired" })
+        .where(eq(s.paymentRequests.id, q8.id));
     await setCap(100n);
     await confirm();
 

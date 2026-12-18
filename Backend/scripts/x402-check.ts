@@ -453,11 +453,17 @@ try {
         pw: PW,
     });
     let k = 0;
-    const pay = (
+    // D31: while a payment waits, later ones to the same payTo are held too. Each call first ends the waiting
+    // ones, so the tests below see only their own rule.
+    const pay = async (
         u: string,
         x: { key?: string; max?: bigint; ai?: AiDeps; purpose?: string } = {},
-    ) =>
-        payHttp(
+    ) => {
+        await db
+            .update(s.paymentRequests)
+            .set({ state: "expired" })
+            .where(eq(s.paymentRequests.state, "awaiting_approval"));
+        return payHttp(
             db,
             d(),
             agent.id,
@@ -471,6 +477,7 @@ try {
             chainTime,
             x.ai,
         );
+    };
     const err = (p: Promise<unknown>) =>
         p.then(
             () => null,
