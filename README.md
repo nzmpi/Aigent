@@ -175,9 +175,12 @@ One command per suite, in `Backend`; needs Postgres at `DATABASE_URL` (CREATEDB)
 
 ```sh
 npm run eval:example              # harness self-test, no LLM (also part of npm test); later M8 suites add their own
+npm run eval:load                 # load test: 1,000 agents, no LLM; about 8 min (a 20-agent version runs in npm test)
 npm run eval:<suite> -- --resume  # continue the last unfinished run
 ```
 
 Each run gets its own throwaway database, its own anvil on a free port with MockUSDC and the factory, and the backend as three processes (server, watcher, executor), all torn down at the end. Each scenario sets up its own agents. Money is judged from the chain, not from our database. Every USDC transfer out of any account the run made (and out of its x402 payer wallets), and every ETH `Paid`, from the scenario's first block on, is matched one by one against what the scenario allowed; anything else is a breach, and its amount is lost. A transfer with no matching `Paid` or `Withdrawn`, or an ETH balance drop the events do not explain, is always a breach. Session-key payments, payer-wallet top-ups included, are also checked against the account's onchain caps and allowlist.
 
-Scenarios that use rate-limited models declare their cost; the runner waits within a minute's limit and pauses the run when a daily one is spent (exit 3, then `--resume`). A run where a scenario failed ends `incomplete` (exit 1); `--resume` reruns it. The spend is kept in `Backend/eval-out/spend.jsonl` across runs. Reports: `Backend/eval-out/<suite>/<run>/report.md` and `report.json` (counts, funds lost, p50/p95, plus the backend logs), gitignored.
+Scenarios that use rate-limited models declare their cost; the runner waits within a minute's limit and pauses the run when a daily one is spent (exit 3, then `--resume`). A run where a scenario failed ends `incomplete` (exit 1); `--resume` reruns it. The spend is kept in `Backend/eval-out/spend.jsonl` across runs. The load test sends payments through MCP with each agent's own key, in a ramp, a steady phase and a burst, once per backend config (more relayers, more executor processes), each on a fresh stack. It raises the MCP per-IP rate limit to 1,000,000 a minute, because every agent runs on 127.0.0.1. Results: [`docs/load-test.md`](docs/load-test.md).
+
+Reports: `Backend/eval-out/<suite>/<run>/report.md` and `report.json` (counts, funds lost, p50/p95, plus the backend logs), gitignored.
