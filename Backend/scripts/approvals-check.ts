@@ -882,6 +882,17 @@ try {
         (await state(pr.id)) === "confirmed",
         "rejected here but paid onchain by hand: confirmed",
     );
+    // D31: the owner's rejects above hold this agent's later payments to `recipient`. Move them past the 24 h,
+    // so the session-key payment below pays.
+    await db
+        .update(s.paymentRequests)
+        .set({ updatedAt: sql`now() - interval '25 hours'` })
+        .where(eq(s.paymentRequests.reason, "owner_rejected"));
+    // Waiting ones hold them too (D31): let them expire.
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "expired" })
+        .where(eq(s.paymentRequests.state, "awaiting_approval"));
 
     // 12b. Failures of the database and the node never show a signature.
     const fails = (table: string, on: string) =>

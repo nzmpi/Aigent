@@ -236,6 +236,11 @@ try {
             /already requested/.test(lastTool(requests[2])),
         "new key for the same payment: refused by the loop, not sent",
     );
+    // D31: the 101 still waiting would hold the payments below to the same recipient: let it expire.
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "expired" })
+        .where(eq(s.paymentRequests.state, "awaiting_approval"));
 
     // 3. Tool error goes back as it is.
     t = await run((r) =>

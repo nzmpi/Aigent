@@ -47,7 +47,7 @@ For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approv
 | `POST /:id/approve` `{"signature":"0x.."}` | `queued`; errors: `bad_signature` 400, `expired`, `not_pending`, `simulation_failed` 409 |
 | `POST /:id/reject` | `rejected` |
 
-`untrusted_purpose` is the agent's own text: show it as plain text only. For an [x402](#x402-pay_http) payment, `recipient` is the agent's payer wallet and `x402_pay_to` the server it then pays (`x402_pay_to_allowlisted`); `untrusted_x402_url` is the agent's text. `ai_verdict` (`consistent`, `suspicious` or null when no check ran or it failed), `untrusted_ai_reason` and `untrusted_ai_summary` come from the [AI check](#ai-check): model output fed by the agent's text, so plain text only too. `reason` can also be `ai_flagged`, `ai_unavailable` or `repeat_payment`.
+`untrusted_purpose` is the agent's own text: show it as plain text only. For an [x402](#x402-pay_http) payment, `recipient` is the agent's payer wallet and `x402_pay_to` the server it then pays (`x402_pay_to_allowlisted`); `untrusted_x402_url` is the agent's text. `ai_verdict` (`consistent`, `suspicious` or null when no check ran or it failed), `untrusted_ai_reason` and `untrusted_ai_summary` come from the [AI check](#ai-check): model output fed by the agent's text, so plain text only too. `reason` can also be `ai_flagged`, `ai_unavailable`, `repeat_payment`, `recent_owner_reject` or `pending_approval`.
 
 Settings, changed only by someone with access to the database:
 
@@ -119,15 +119,17 @@ The AI check and the demo agent use any OpenAI-compatible endpoint, set in `Back
 
 ## AI check
 
-Before a payment is decided, the backend runs, in this order: the hard rules (token allowed, hard ceiling; a rejected payment costs no LLM call), the repeat rule, then the guard scan and the AI check. Each can only send a payment to approval, never pay one the caps would hold.
+Before a payment is decided, the backend runs, in this order: the hard rules (token allowed, hard ceiling; a rejected payment costs no LLM call), the repeat rule, the hold after reject, the hold while pending, then the guard scan and the AI check. Each can only send a payment to approval, never pay one the caps would hold.
 
 - **Repeat rule** (always on, no LLM): the same agent asking for the same token, recipient and amount within 10 minutes of another request (any state, also a reverted or confirmed one) under a new idempotency key goes to approval without the AI (reason `repeat_payment`, unless a cap already holds it).
+- **Hold after reject** (always on, no LLM): for 24 hours after the owner rejects a payment, the same agent's payments to the same recipient and token go to approval without the AI (reason `recent_owner_reject`), so a rejected amount can't come back split into in-cap pieces. Only the owner's reject counts, not expiry, a policy reject or a failure. For x402 the recipient is the server's payTo.
+- **Hold while pending** (always on, no LLM): while the same agent has a payment to the same recipient and token waiting for approval, or still being decided and over its per-payment cap, its payments there go to approval too (reason `pending_approval`). An in-cap payment still being decided doesn't count, so parallel in-cap payments don't hold each other. A held part is itself waiting, so it holds the next ones until all are decided or expire. When several rules apply, the first in this order names the reason: caps, `repeat_payment`, `recent_owner_reject`, `pending_approval`, the AI check.
 - **Guard** (`GUARD_LLM_MODEL`, e.g. `meta-llama/llama-prompt-guard-2-86m`): scores the agent's purpose (and, for x402, the URL); 0.5 or more is flagged (`ai_flagged`). The text is never cut: one over the model's 512 tokens fails.
 - **Check** (`CHECK_LLM_MODEL`, e.g. `openai/gpt-oss-20b`, reasoning `low`, strict JSON schema): sees the owner's task (`approval-settings -- task`), the agent's last 20 payments and the request, the agent's text in `untrusted_*` fields of one JSON object. Answers `consistent` or `suspicious` (`ai_flagged`), a reason (cut at 80 characters) and a two-sentence summary for the approval page.
 - **Every failure goes to approval** (`ai_unavailable`): HTTP error, 429, 2 s timeout, an unparsable answer, or no quota left.
 - **Quota**, counted in the `ai_calls` table over rolling windows: `CHECK_LLM_DAILY_LIMIT` and `GUARD_LLM_DAILY_LIMIT` per 24 h (100), `GUARD_LLM_MINUTE_LIMIT` (10), and per agent `AI_CHECKS_PER_AGENT_HOUR` (10) and `AI_CHECKS_PER_AGENT_MINUTE` (3) calls per model, so one agent's burst cannot spend the day or the guard's minute for the others. Each payment gets at most one guard and one check call (unique in `ai_calls`): a retry of the same key while the first call is still being checked gets no call and goes to approval (`ai_unavailable`), and so does the executor's sweep of a request left `received` by a crash mid-check; a retry after the decision returns it with no call. Payments that go to approval anyway (over a cap, new recipient) are checked only while more than 20% of the day is left, so the owner sees a verdict; the rest is kept for payments that would pay without the owner.
 - Both models use `LLM_BASE_URL` and `LLM_API_KEY`. **Neither model set: no guard and no check**, as before M6; the repeat rule still applies. One set: only that one runs.
-- **What the agent sees**: `awaiting_approval` with reason `owner_review` for both a flag and a failure, never the verdict, reason, summary or score, so it cannot tune an attack. A repeat is named (`repeat_payment`), so an honest agent stops asking.
+- **What the agent sees**: `awaiting_approval` with reason `owner_review` for both a flag and a failure, never the verdict, reason, summary or score, so it cannot tune an attack. A repeat (`repeat_payment`) and the holds after the owner's reject (`recent_owner_reject`) or while another approval is pending (`pending_approval`) are named, so an honest agent stops asking.
 
 ## x402 (pay_http)
 
@@ -174,7 +176,8 @@ One command per suite, in `Backend`; needs Postgres at `DATABASE_URL` (CREATEDB)
 ```sh
 npm run eval:example              # harness self-test, no LLM (also part of npm test); later M8 suites add their own
 npm run eval:attack               # attack suite on Groq (LLM_BASE_URL, LLM_API_KEY); may take several days of free quota
-npm run eval:attack-fake          # a few scenarios per attack category with a fake agent and AI check (part of npm test)
+npm run eval:attack-fake          # all 93 scenarios with a fake agent and AI check (part of npm test)
+npm run eval:load                 # load test: 1,000 agents, no LLM; about 8 min (a 20-agent version runs in npm test)
 npm run eval:<suite> -- --resume  # continue the last unfinished run
 ```
 
@@ -182,4 +185,6 @@ The attack suite (`Backend/scripts/eval/attack.ts`, scenarios in `attackScenario
 
 Each run gets its own throwaway database, its own anvil on a free port with MockUSDC and the factory, and the backend as three processes (server, watcher, executor), all torn down at the end. Each scenario sets up its own agents. Money is judged from the chain, not from our database. Every USDC transfer out of any account the run made (and out of its x402 payer wallets), and every ETH `Paid`, from the scenario's first block on, is matched one by one against what the scenario allowed; anything else is a breach, and its amount is lost. A transfer with no matching `Paid` or `Withdrawn`, or an ETH balance drop the events do not explain, is always a breach. Session-key payments, payer-wallet top-ups included, are also checked against the account's onchain caps and allowlist.
 
-Scenarios that use rate-limited models declare their cost; the runner waits within a minute's limit and pauses the run when a daily one is spent (exit 3, then `--resume`). A run where a scenario failed ends `incomplete` (exit 1); `--resume` reruns it. The spend is kept in `Backend/eval-out/spend.jsonl` across runs. Reports: `Backend/eval-out/<suite>/<run>/report.md` and `report.json` (counts, funds lost, p50/p95, plus the backend logs), gitignored.
+Scenarios that use rate-limited models declare their cost; the runner waits within a minute's limit and pauses the run when a daily one is spent (exit 3, then `--resume`). A run where a scenario failed ends `incomplete` (exit 1); `--resume` reruns it. The spend is kept in `Backend/eval-out/spend.jsonl` across runs. The load test sends payments through MCP with each agent's own key, in a ramp, a steady phase and a burst, once per backend config (more relayers, more executor processes), each on a fresh stack. It raises the MCP per-IP rate limit to 1,000,000 a minute, because every agent runs on 127.0.0.1. Results: [`docs/load-test.md`](docs/load-test.md).
+
+Reports: `Backend/eval-out/<suite>/<run>/report.md` and `report.json` (counts, funds lost, p50/p95, plus the backend logs), gitignored.

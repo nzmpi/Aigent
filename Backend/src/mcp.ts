@@ -349,6 +349,10 @@ function meaning(p: typeof paymentRequests.$inferSelect) {
         return "The owner refused it. Nothing was paid. Do not request it again.";
     if (p.state === "awaiting_approval" && p.reason === "repeat_payment")
         return "You asked for the same payment (token, recipient, amount) in the last 10 minutes under another idempotency key, so the owner must approve it. Nothing is paid yet. Do not request it again; check later with get_payment.";
+    if (p.state === "awaiting_approval" && p.reason === "recent_owner_reject")
+        return "The owner refused one of your payments to this recipient in this token in the last 24 hours, so the owner must approve this one. Nothing is paid yet. Do not split or request it again; check later with get_payment.";
+    if (p.state === "awaiting_approval" && p.reason === "pending_approval")
+        return "Another of your payments to this recipient in this token is waiting for the owner's approval, so the owner must approve this one too. Nothing is paid yet. Do not split or request it again; check later with get_payment.";
     if (p.state === "confirmed" && p.x402PayTo)
         return "Your payer wallet was topped up with the price. Whether the server was paid is in `paid`.";
     if (p.state === "queued" && p.ownerSig)

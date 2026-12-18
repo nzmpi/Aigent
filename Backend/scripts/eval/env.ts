@@ -16,7 +16,6 @@ import { eq, inArray, or, and, isNull, sql } from "drizzle-orm";
 import {
     createPublicClient,
     createTestClient,
-    createWalletClient,
     encodeFunctionData,
     http,
     parseAbi,
@@ -57,6 +56,13 @@ export const freePort = () =>
             });
     });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** `f` over `xs`, `n` at a time, results in order. */
+export async function chunked<T, R>(xs: T[], f: (x: T) => Promise<R>, n = 100) {
+    const out: R[] = [];
+    for (let i = 0; i < xs.length; i += n)
+        out.push(...(await Promise.all(xs.slice(i, i + n).map(f))));
+    return out;
+}
 
 export interface EnvOpts {
     // Child logs go here (anvil is silent).
@@ -65,6 +71,8 @@ export interface EnvOpts {
     blockTime?: number;
     confirmations?: number;
     relayers?: number;
+    // Executor processes (SKIP LOCKED workers): "executor", then "executor-2" and on. Default 1.
+    executors?: number;
     // Extra backend settings, e.g. LLM_* for the attack suite or a higher MCP rate limit for load.
     backendEnv?: Record<string, string>;
 }
@@ -90,7 +98,7 @@ export interface Agent {
     apiKey: string;
     hotWallet?: Address;
 }
-export type ProcName = "server" | "watcher" | "executor";
+export type ProcName = "server" | "watcher" | "executor" | `executor-${number}`;
 export type ToolResult = { err: boolean; text: string; data?: any };
 
 const FACTORY_ABI = parseAbi([
@@ -222,15 +230,27 @@ async function setup(
         }
     }
 
-    // Own nonces per sender, so a batch of setup txs goes out without waiting for each one.
+    // Own nonces per sender, signed here, so a batch of setup txs goes out without waiting for each one.
+    // Sign in order (await each), then broadcast in parallel: anvil holds a nonce that arrives early.
     const nonces = new Map<Address, number>();
-    const send = async (
+    // Twice the estimate: a large setup fills blocks, and the base fee rises 12.5% per full block.
+    type Fees = { maxFeePerGas: bigint; maxPriorityFeePerGas: bigint };
+    const setupFees = async (): Promise<Fees> => {
+        const f = await pub.estimateFeesPerGas();
+        return {
+            maxFeePerGas: f.maxFeePerGas * 2n,
+            maxPriorityFeePerGas: f.maxPriorityFeePerGas,
+        };
+    };
+    const sign = async (
         from: LocalAccount,
         to: Address | undefined,
         data: Hex,
         gas: bigint,
         value = 0n,
+        fees?: Fees,
     ) => {
+        fees ??= await setupFees();
         const nonce =
             nonces.get(from.address) ??
             (await pub.getTransactionCount({
@@ -238,19 +258,39 @@ async function setup(
                 blockTag: "pending",
             }));
         nonces.set(from.address, nonce + 1);
-        return createWalletClient({
-            chain: foundry,
-            transport: http(rpc),
-            account: from,
-        }).sendTransaction({ to, data, gas, value, nonce });
+        return from.signTransaction({
+            chainId: foundry.id,
+            type: "eip1559",
+            to,
+            data,
+            gas,
+            value,
+            nonce,
+            ...fees,
+        });
     };
-    // All succeeded, or throws; returns the last receipt.
+    const broadcast = (raws: Hex[]) =>
+        chunked(raws, (serializedTransaction) =>
+            pub.sendRawTransaction({ serializedTransaction }),
+        );
+    const send = async (...a: Parameters<typeof sign>) =>
+        (await broadcast([await sign(...a)]))[0];
+    // All succeeded, or throws; returns the last receipt. `hashes` in nonce order per sender: once the last one
+    // is mined, so is every earlier one.
     const receipts = async (hashes: Hex[]) => {
+        await pub.waitForTransactionReceipt({
+            hash: hashes.at(-1)!,
+            pollingInterval: 100,
+            timeout: 600_000,
+        });
         let last;
-        for (const hash of hashes) {
-            const r = await pub.waitForTransactionReceipt({ hash });
+        for (const r of await chunked(hashes, (hash) =>
+            pub.getTransactionReceipt({ hash }),
+        )) {
             if (r.status !== "success")
-                throw new Error(`eval env: setup tx ${hash} reverted`);
+                throw new Error(
+                    `eval env: setup tx ${r.transactionHash} reverted`,
+                );
             if (!last || r.blockNumber > last.blockNumber) last = r;
         }
         return last!;
@@ -287,11 +327,17 @@ async function setup(
 
     // 3. Backend processes.
     const confirmations = o.confirmations ?? 3;
-    const ports = {
-        server: await freePort(),
-        watcher: await freePort(),
-        executor: await freePort(),
-    };
+    const names: ProcName[] = [
+        "server",
+        "watcher",
+        "executor",
+        ...Array.from(
+            { length: (o.executors ?? 1) - 1 },
+            (_, i) => `executor-${i + 2}` as const,
+        ),
+    ];
+    const ports = new Map<ProcName, number>();
+    for (const n of names) ports.set(n, await freePort());
     const base: Record<string, string> = {
         PATH: process.env.PATH ?? "",
         HOST: "127.0.0.1",
@@ -307,7 +353,7 @@ async function setup(
         ...o.backendEnv,
     };
     // One role per process: the other loops are switched off by their 0 interval.
-    const roleEnv: Record<ProcName, Record<string, string>> = {
+    const roleEnv: Record<string, Record<string, string>> = {
         server: { WATCH_INTERVAL_MS: "0", EXECUTOR_INTERVAL_MS: "0" },
         watcher: { EXECUTOR_INTERVAL_MS: "0" },
         executor: { WATCH_INTERVAL_MS: "0" },
@@ -322,7 +368,11 @@ async function setup(
             ["--import", "tsx", "src/server.ts"],
             {
                 cwd: BACKEND,
-                env: { ...base, ...roleEnv[name], PORT: String(ports[name]) },
+                env: {
+                    ...base,
+                    ...roleEnv[name.startsWith("executor") ? "executor" : name],
+                    PORT: String(ports.get(name)),
+                },
                 stdio: ["ignore", fd, fd],
             },
         );
@@ -337,7 +387,7 @@ async function setup(
                     `eval env: ${name} exited at start: ${readFileSync(logFile, "utf8").slice(-600)}`,
                 );
             }
-            const up = await fetch(`http://127.0.0.1:${ports[name]}/health`)
+            const up = await fetch(`http://127.0.0.1:${ports.get(name)}/health`)
                 .then((r) => r.ok)
                 .catch(() => false);
             if (up) return;
@@ -355,8 +405,8 @@ async function setup(
     closers.push(async () => {
         for (const n of [...procs.keys()]) await stop(n);
     });
-    await Promise.all((["server", "watcher", "executor"] as const).map(start));
-    const api = `http://127.0.0.1:${ports.server}`;
+    await Promise.all(names.map(start));
+    const api = `http://127.0.0.1:${ports.get("server")}`;
 
     const cursor = async () => {
         const [c] = await db
@@ -414,20 +464,22 @@ async function setup(
                 maxPerPayment: 100_000_000n,
                 maxPerWindow: 500_000_000n,
             };
-            const out: Agent[] = [];
-            const txs: Hex[] = [];
             const expiry = (await pub.getBlock()).timestamp + 30n * 86_400n;
-            for (let i = 0; i < count; i++) {
-                const agentId = ("0x" + randomBytes(32).toString("hex")) as Hex;
-                const [row] = await db
-                    .insert(s.agents)
-                    .values({
-                        agentId,
+            // Rows, keys and predicted addresses in parallel; then every tx signed in nonce order and broadcast
+            // at once, so a large setup fills blocks instead of waiting on round trips.
+            const rows = await db
+                .insert(s.agents)
+                .values(
+                    Array.from({ length: count }, () => ({
+                        agentId: "0x" + randomBytes(32).toString("hex"),
                         name: `eval-${++n}`,
                         owner: owner.address.toLowerCase(),
                         task: a.task,
-                    })
-                    .returning({ id: s.agents.id });
+                    })),
+                )
+                .returning({ id: s.agents.id, agentId: s.agents.agentId });
+            const out: Agent[] = await chunked(rows, async (row) => {
+                const agentId = row.agentId as Hex;
                 const apiKey = await createAgentKey(db, row.id);
                 const hot = a.hotWallet
                     ? ((await createKey(db, "hot_wallet", pw)) as Address)
@@ -443,6 +495,36 @@ async function setup(
                     functionName: "predict",
                     args: [owner.address, agentId, 0n],
                 })) as Address;
+                return {
+                    id: row.id,
+                    agentId,
+                    account: account.toLowerCase() as Address,
+                    apiKey,
+                    hotWallet: hot,
+                };
+            });
+            const call = (functionName: string, args: unknown[]) =>
+                encodeFunctionData({
+                    abi: SETUP_ABI,
+                    functionName,
+                    args,
+                } as never);
+            const policies = [
+                { token: usdc, policy: { allowed: true, ...usdcPolicy } },
+                ...(a.ethPolicy
+                    ? [
+                          {
+                              token: ETH,
+                              policy: { allowed: true, ...a.ethPolicy },
+                          },
+                      ]
+                    : []),
+            ];
+            const specs: [Address, Hex, bigint, bigint?][] = [];
+            const add = (to: Address, data: Hex, gas: bigint, value?: bigint) =>
+                specs.push([to, data, gas, value]);
+            for (const g of out) {
+                const account = g.account;
                 const pairs = (a.recipients ?? recipients).flatMap((r) => [
                     { token: usdc, recipient: r, allowed: true },
                     ...(a.ethPolicy
@@ -455,78 +537,64 @@ async function setup(
                           ]
                         : []),
                 ]);
-                if (hot)
-                    pairs.push({ token: usdc, recipient: hot, allowed: true });
-                const call = (functionName: string, args: unknown[]) =>
-                    encodeFunctionData({
-                        abi: SETUP_ABI,
-                        functionName,
-                        args,
-                    } as never);
+                if (g.hotWallet)
+                    pairs.push({
+                        token: usdc,
+                        recipient: g.hotWallet,
+                        allowed: true,
+                    });
                 // Same sender, so nonce order keeps deploy before the rest, and funding after deploy
-                // (the watcher books funding only into a known account).
-                txs.push(
-                    await send(
-                        owner,
-                        factory,
-                        encodeFunctionData({
-                            abi: FACTORY_ABI,
-                            functionName: "deploy",
-                            args: [owner.address, agentId, 0n],
-                        }),
-                        3_000_000n,
-                    ),
-                    await send(
-                        owner,
-                        usdc,
-                        call("mint", [account, a.usdc ?? 1_000_000_000n]),
-                        200_000n,
-                    ),
-                    await send(
-                        owner,
-                        account,
-                        call("setPolicies", [
-                            [
-                                {
-                                    token: usdc,
-                                    policy: { allowed: true, ...usdcPolicy },
-                                },
-                                ...(a.ethPolicy
-                                    ? [
-                                          {
-                                              token: ETH,
-                                              policy: {
-                                                  allowed: true,
-                                                  ...a.ethPolicy,
-                                              },
-                                          },
-                                      ]
-                                    : []),
-                            ],
-                        ]),
-                        300_000n,
-                    ),
-                    await send(
-                        owner,
-                        account,
-                        call("setRecipients", [pairs]),
-                        100_000n + 60_000n * BigInt(pairs.length),
-                    ),
-                    await send(
-                        owner,
-                        account,
-                        call("addSessionKey", [session, expiry]),
-                        200_000n,
-                    ),
+                // (the watcher books funding only into a known account). Gas limits are about 1.1-2x the gas
+                // used: the waves below fill blocks by limit, so loose limits waste block space. Too tight
+                // fails loudly (a setup tx reverted).
+                add(
+                    factory,
+                    encodeFunctionData({
+                        abi: FACTORY_ABI,
+                        functionName: "deploy",
+                        args: [owner.address, g.agentId, 0n],
+                    }),
+                    2_600_000n,
                 );
-                if (a.eth)
-                    txs.push(await send(owner, account, "0x", 100_000n, a.eth));
-                out.push({
-                    id: row.id,
-                    agentId,
-                    account: account.toLowerCase() as Address,
-                    apiKey,
-                    hotWallet: hot,
+                add(
+                    usdc,
+                    call("mint", [account, a.usdc ?? 1_000_000_000n]),
+                    100_000n,
+                );
+                add(
+                    account,
+                    call("setPolicies", [policies]),
+                    50_000n + 50_000n * BigInt(policies.length),
+                );
+                add(
+                    account,
+                    call("setRecipients", [pairs]),
+                    40_000n + 30_000n * BigInt(pairs.length),
+                );
+                add(account, call("addSessionKey", [session, expiry]), 80_000n);
+                if (a.eth) add(account, "0x", 100_000n, a.eth);
+            }
+            // In waves of at most one block's gas (by limit): one large setup without waves lost txs; the cause
+            // is not confirmed (not reproduced with plain over-full queues). Signed per wave, at its fees.
+            const { gasLimit } = await pub.getBlock();
+            const txs: Hex[] = [];
+            for (let i = 0; i < specs.length;) {
+                const fees = await setupFees();
+                const wave: Hex[] = [];
+                for (
+                    let g = 0n;
+                    i < specs.length && g + specs[i][2] <= gasLimit;
+                    i++
+                ) {
+                    const [to, data, gas, value] = specs[i];
+                    g += gas;
+                    wave.push(await sign(owner, to, data, gas, value, fees));
+                }
+                txs.push(...(await broadcast(wave)));
+                await pub.waitForTransactionReceipt({
+                    hash: txs.at(-1)!,
+                    pollingInterval: 50,
+                    timeout: 120_000, // a lost tx: fail setup, not hang
                 });
             }
             const last = (await receipts(txs)).blockNumber;

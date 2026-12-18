@@ -218,6 +218,12 @@ async function claimOne(
                 .from(paymentRequests)
                 .innerJoin(accounts, eq(accounts.id, paymentRequests.accountId))
                 .where(eq(paymentRequests.id, paymentId));
+            // Not queued (e.g. a stray job, or still awaiting approval): nothing to send, end the job. Re-checked
+            // under the locks below.
+            if (ref.p.state !== "queued") {
+                await done();
+                return "done";
+            }
             const ownerSig = ref.p.ownerSig as Hex | null;
             let deadline: bigint;
             let session: LocalAccount | undefined;
