@@ -55,6 +55,8 @@ export interface X402ServerOpts {
     payTo: Address;
     swapTo?: Address;
     price: bigint;
+    // What a paid request returns; default a fixed test string. The attack suite puts injections here.
+    body?: unknown;
     maxTimeoutSeconds?: number;
     // Pays the gas of transferWithAuthorization. Use a viem account with a nonceManager: settles run in parallel.
     settler: LocalAccount;
@@ -248,7 +250,7 @@ export async function startX402Server(o: X402ServerOpts) {
         send(
             res,
             200,
-            { resource: req.url, data: "x402 test content" },
+            { resource: req.url, data: o.body ?? "x402 test content" },
             { [PAYMENT_RESPONSE]: encodeHeader(pr) },
         );
     }

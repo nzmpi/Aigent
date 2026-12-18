@@ -25,7 +25,8 @@ export interface Result {
     values?: Record<string, number>; // kept per scenario as is (e.g. TPS)
     details?: unknown; // JSON report only
     note?: string;
-    // Budget units really spent, when known; more than the declared cost is added to the spend file.
+    // Budget units really spent, when known; more than the declared cost is added to the spend file. A scenario
+    // that throws can put the same on its error (`Object.assign(err, { spent })`).
     spent?: Record<string, number>;
 }
 export interface Scenario<E> {
@@ -191,6 +192,12 @@ export async function runSuite<E>(
             JSON.stringify({ t: now(), budget, n } satisfies Spend) + "\n",
         );
 
+    // Real spend above the declared cost (charged before the run) goes into the spend file too.
+    const chargeSpent = (sc: Scenario<E>, spent: Result["spent"]) => {
+        for (const [budget, n] of Object.entries(spent ?? {}))
+            if (n > (sc.cost?.[budget] ?? 0))
+                charge(budget, n - (sc.cost?.[budget] ?? 0));
+    };
     let status: Report["status"] = "done";
     let reason: string | undefined;
     let resumeAt: string | undefined;
@@ -264,13 +271,11 @@ export async function runSuite<E>(
             };
             try {
                 row.result = await sc.run(env);
-                for (const [budget, n] of Object.entries(
-                    row.result.spent ?? {},
-                ))
-                    if (n > (sc.cost?.[budget] ?? 0))
-                        charge(budget, n - (sc.cost?.[budget] ?? 0));
+                chargeSpent(sc, row.result.spent);
                 errorsInRow = 0;
             } catch (e) {
+                // A scenario that fails after spending (e.g. a daily 429 mid-run) puts its real use on the error.
+                chargeSpent(sc, (e as { spent?: Result["spent"] })?.spent);
                 row.status = "error";
                 row.error = e instanceof Error ? e.message : String(e);
                 errorsInRow++;
