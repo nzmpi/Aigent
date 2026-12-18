@@ -1,0 +1,1 @@
+CREATE INDEX "payment_requests_owner_reject_idx" ON "payment_requests" USING btree ("agent_id","updated_at") WHERE "payment_requests"."reason" = 'owner_rejected';

@@ -1,5 +1,5 @@
 // Intake on real Postgres: rules end to end, window cap and idempotency under concurrency.
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import {
     intakePayment as intake,
@@ -267,6 +267,113 @@ try {
                     (r.reason as { status?: number }).status === 409,
             ),
         "conflict race: one winner, 19 x 409",
+    );
+
+    // D31 hold after reject: agents b1, b2, each one account with room for many in-cap payments.
+    const R2 = "0x" + "55".repeat(20); // allowlisted too
+    const H = "0x" + "66".repeat(20); // b1's x402 hot wallet, allowlisted
+    const mkAgent = async (k: string, nonce: number) => {
+        const [ag] = await db
+            .insert(s.agents)
+            .values({ agentId: "0x" + k.repeat(32), name: "b" + k })
+            .returning();
+        const [ac] = await db
+            .insert(s.accounts)
+            .values({
+                agentId: ag.id,
+                owner: "0x" + "99".repeat(20),
+                nonce: String(nonce),
+                address: "0x" + String(nonce).repeat(40).slice(0, 40),
+            })
+            .returning();
+        for (const token of [USDC, ETH]) {
+            await db.insert(s.accountPolicies).values({
+                accountId: ac.id,
+                token,
+                allowed: true,
+                maxPerPayment: "100",
+                maxPerWindow: "100000",
+                hardCeiling: "1000",
+            });
+            for (const recipient of [R, R2, H])
+                await db
+                    .insert(s.accountRecipients)
+                    .values({ accountId: ac.id, token, recipient });
+        }
+        return { agentId: ag.id, accountId: ac.id };
+    };
+    const b1 = await mkAgent("c1", 7);
+    const b2 = await mkAgent("c2", 8);
+    let amt = 0n; // a new amount each time, so the repeat rule (D29) never fires here
+    const pay = (o: Partial<PaymentInput> = {}) =>
+        intakePayment(db, req({ ...b1, amount: 50n + ++amt, ...o }), W);
+    // The owner rejects 300 (over the per-payment cap) on the approval page.
+    const big = await pay({ amount: 300n });
+    ok(big.state === "awaiting_approval", "D31: 300 goes to approval");
+    const setRow = (id: string, set: Record<string, unknown>) =>
+        db
+            .update(s.paymentRequests)
+            .set({ ...set, updatedAt: sql`now()` })
+            .where(eq(s.paymentRequests.id, id));
+    await setRow(big.id, { state: "rejected", reason: "owner_rejected" });
+    const part = await pay();
+    ok(
+        part.state === "awaiting_approval" &&
+            part.reason === "recent_owner_reject" &&
+            part.windowIndex === null,
+        "D31: in-cap part after the owner's reject: approval",
+    );
+    ok(
+        (await pay({ recipient: R.toUpperCase().replace("0X", "0x") }))
+            .reason === "recent_owner_reject",
+        "D31: address case ignored",
+    );
+    ok(
+        (await pay({ recipient: R2 })).state === "queued",
+        "D31: other recipient pays",
+    );
+    ok((await pay({ token: ETH })).state === "queued", "D31: other token pays");
+    ok(
+        (await pay({ ...b2 })).state === "queued",
+        "D31: other agent, same recipient and token, pays",
+    );
+    // x402: the real recipient is payTo, the onchain one the hot wallet.
+    const x402 = (payTo: string) =>
+        pay({ recipient: H, x402: { payTo, url: "http://x/y" } });
+    ok(
+        (await x402(R)).reason === "recent_owner_reject",
+        "D31: x402 with payTo = rejected recipient: approval",
+    );
+    ok((await x402(R2)).state === "queued", "D31: x402 to another payTo pays");
+    // After 24 h (DB clock: reject time vs the request's created_at) it pays again.
+    await db
+        .update(s.paymentRequests)
+        .set({ updatedAt: sql`now() - interval '24 hours 1 minute'` })
+        .where(eq(s.paymentRequests.id, big.id));
+    ok((await pay()).state === "queued", "D31: after 24 h: pays");
+    // Only the owner's reject counts: expiry, a policy reject or a failure don't.
+    for (const [state, reason] of [
+        ["expired", "over_payment_cap"],
+        ["rejected", "over_hard_ceiling"],
+        ["failed", "reverted onchain: 0x1"],
+    ]) {
+        const r = await pay({ recipient: R2, amount: 300n });
+        await setRow(r.id, { state, reason });
+        ok(
+            (await pay({ recipient: R2 })).state === "queued",
+            `D31: ${state} (${reason}) doesn't hold`,
+        );
+    }
+    // x402 reject holds later direct payments to its payTo.
+    const xr = await pay({
+        recipient: H,
+        amount: 300n,
+        x402: { payTo: R2, url: "http://x/z" },
+    });
+    await setRow(xr.id, { state: "rejected", reason: "owner_rejected" });
+    ok(
+        (await pay({ recipient: R2 })).reason === "recent_owner_reject",
+        "D31: owner's reject of an x402 payment holds direct payments to its payTo",
     );
 } finally {
     await drop();

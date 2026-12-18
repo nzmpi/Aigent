@@ -200,6 +200,10 @@ export const paymentRequests = pgTable(
             t.recipient,
             t.createdAt,
         ),
+        // Hold after reject (D31): only the owner's rejects, so the index stays small.
+        index("payment_requests_owner_reject_idx")
+            .on(t.agentId, t.updatedAt)
+            .where(sql`${t.reason} = 'owner_rejected'`),
     ],
 );
 

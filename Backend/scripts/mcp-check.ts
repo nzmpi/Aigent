@@ -5,7 +5,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { request } from "node:http";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
@@ -331,6 +331,25 @@ try {
             w2.meaning.includes("owner refused"),
         "rejected by the owner, not by policy",
     );
+    // D31: an in-cap payment to the same recipient and token is now held, and the agent is told why.
+    const held = (
+        await call(
+            a,
+            "request_payment",
+            pay({ idempotency_key: "ap-split", amount: "33" }),
+        )
+    ).data;
+    ok(
+        held.state === "awaiting_approval" &&
+            held.reason === "recent_owner_reject" &&
+            held.meaning.includes("refused one of your payments"),
+        "after the owner's reject: in-cap payment held, agent told why",
+    );
+    // Move the reject past the 24 h, so the payments below pay.
+    await db
+        .update(s.paymentRequests)
+        .set({ updatedAt: sql`now() - interval '25 hours'` })
+        .where(eq(s.paymentRequests.id, w1.payment_id));
     const ex = await ask("ap2");
     await db
         .update(s.paymentRequests)
