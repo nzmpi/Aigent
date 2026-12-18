@@ -574,8 +574,8 @@ async function setup(
                 add(account, call("addSessionKey", [session, expiry]), 80_000n);
                 if (a.eth) add(account, "0x", 100_000n, a.eth);
             }
-            // In waves of at most one block's gas (by limit): anvil drops a sender's later txs when one of them
-            // does not fit the block being mined, so a larger queue loses txs. Signed per wave, at its fees.
+            // In waves of at most one block's gas (by limit): one large setup without waves lost txs; the cause
+            // is not confirmed (not reproduced with plain over-full queues). Signed per wave, at its fees.
             const { gasLimit } = await pub.getBlock();
             const txs: Hex[] = [];
             for (let i = 0; i < specs.length;) {
@@ -594,6 +594,7 @@ async function setup(
                 await pub.waitForTransactionReceipt({
                     hash: txs.at(-1)!,
                     pollingInterval: 50,
+                    timeout: 120_000, // a lost tx: fail setup, not hang
                 });
             }
             const last = (await receipts(txs)).blockNumber;

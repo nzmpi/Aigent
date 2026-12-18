@@ -173,7 +173,7 @@ One command per suite, in `Backend`; needs Postgres at `DATABASE_URL` (CREATEDB)
 
 ```sh
 npm run eval:example              # harness self-test, no LLM (also part of npm test); later M8 suites add their own
-npm run eval:load                 # load test: 1,000 agents, no LLM; about 10 min (a 20-agent version runs in npm test)
+npm run eval:load                 # load test: 1,000 agents, no LLM; about 8 min (a 20-agent version runs in npm test)
 npm run eval:<suite> -- --resume  # continue the last unfinished run
 ```
 

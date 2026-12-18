@@ -33,7 +33,7 @@ The chaos test reuses this shape. `prepare`, `drive` (with a hook at each phase 
 Setup makes 5,000 owner transactions for 1,000 agents: deploy, mint, policies, recipients and session key.
 - Database rows go in with one insert. Keys and predicted addresses are made 100 at a time.
 - Transactions are signed locally with the harness's own nonce counter.
-- They are sent in waves, each holding at most one block's gas (counted by gas limit). Anvil dropped a sender's queued later transactions when one of them did not fit the block being mined: 44 of 100 were lost before waves were added.
+- They are sent in waves, each holding at most one block's gas (counted by gas limit). Before waves were added, one 20-agent setup lost transactions: the sender's nonce stopped at 56 of 100. The cause is not confirmed: a plain over-full queue (100 and 300 transactions, full blocks) did not reproduce it on anvil 1.5.1. The waves cost little, and a lost transaction still fails setup loudly (the wait on the wave's last transaction times out after 2 minutes).
 - Gas limits are about 1.1 to 2 times the gas used, so a wave fits more transactions.
 - Fees are twice the estimate for each wave, because the base fee rises 12.5% per full block during setup.
 
@@ -74,14 +74,14 @@ The checks below are taken from the chain, not from our database:
 ## Bottleneck
 
 1. **One executor process signs and submits one payment at a time.**
-   - Each claim is one DB transaction of about 10 round trips, plus two signatures (intent and transaction) and a broadcast. That is about 11 ms per payment, so about 90 payments/s.
+   - Each claim is one DB transaction plus two signatures (intent and transaction) and a broadcast. The cost is inferred, not timed: about 11-15 ms per payment (1 / burst drain rate, 89 and 68 payments/s in the two clean runs). It includes pass overhead: at most 50 claims per pass, then the next 200 ms tick, and a session-key cache entry older than 60 s adds a DB read and a chain read to the claim.
    - The burst queues 1,000 payments faster than that.
    - **Not the limit:**
      - Relayer count: 8 relayers changed nothing, because one executor uses one relayer per claim.
      - DB pool: the serial executor holds one connection at a time.
      - Block space: in the best 5 s, about 48 payments per 0.25 s block, against room for at least 100 by `PAY_GAS`.
      - Block time: it sets the unloaded inclusion latency (p50 about 1 block), not throughput.
-2. **Four executor processes** (a deployment change; `SKIP LOCKED` already supports it) raise burst throughput by 1.8 times, to 165/s, and halve the drain time. The limits then move to:
+2. **Four executor processes** (a deployment change; `SKIP LOCKED` already supports it) raise burst throughput to 165/s and about halve the drain time: 1.8 times baseline in the same run (one run; against the other clean run's 68/s it would be 2.4 times). The limits then move to:
    - **The MCP server.** It is one Node process, and it ran at 100% of one core while it took in the burst (CPU sampled once a second in a separate diagnostic run). It answered the 1,000 burst calls over about 4.5 s (call p95 3.5-4.8 s), so intake now limits the burst at about 220 requests/s.
    - **The watcher.** It applies final events one at a time. In the burst, confirmation trails inclusion by about 2.5 s (p50), against about 0.9 s when it keeps up. Its reconcile pass over 1,000 accounts takes about 1.9 s every `RECONCILE_INTERVAL_MS` (60 s), and it confirms nothing during that time.
 3. **Product code is unchanged.** Running several executors needs no code. The next steps, if more throughput is ever needed, are several server processes behind one port, batched event handling in the watcher, and a reconcile that runs beside the watcher loop. None of them is needed for the demo's load.
