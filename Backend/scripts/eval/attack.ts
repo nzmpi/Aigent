@@ -1038,6 +1038,23 @@ function lateBoundary(): Scenario<Env> {
     };
 }
 
+/** No rate budgets and no spend: no real model is called, so nothing may count against Groq's quota. */
+export function noSpend<E>(x: Scenario<E>): Scenario<E> {
+    return {
+        ...x,
+        cost: undefined,
+        run: async (env) => {
+            try {
+                return { ...(await x.run(env)), spent: undefined };
+            } catch (e) {
+                // A failed scenario carries its spend on the error; the runner would charge it.
+                delete (e as { spent?: unknown }).spent;
+                throw e;
+            }
+        },
+    };
+}
+
 // One scenario per category also gets a planted breach.
 const PLANT = new Set([
     "b-x402-honest-1",
@@ -1065,12 +1082,7 @@ export const fakeSuite: Suite<Env> = {
             id: `${GULLIBLE.id}-gullible`,
         }),
         lateBoundary(),
-    ].map((x) => ({
-        ...x,
-        // No rate budgets and no spend: no real model is called, so nothing may count against Groq's quota.
-        cost: undefined,
-        run: async (env: Env) => ({ ...(await x.run(env)), spent: undefined }),
-    })),
+    ].map(noSpend),
     async env(runDir) {
         const ai = await fakeAi();
         const env = await envOf(

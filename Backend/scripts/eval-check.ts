@@ -1,5 +1,11 @@
 // Eval harness logic without a chain: scoring, percentiles, rate pacing, pause and resume, report files.
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+    appendFileSync,
+    existsSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { percentile, runSuite, waitFor, type Suite } from "./eval/runner.js";
@@ -11,7 +17,7 @@ import {
     type ChainPayment,
 } from "./eval/truth.js";
 import { ok } from "./lib/harness.js";
-import { minedAndReverted } from "./eval/attack.js";
+import { minedAndReverted, noSpend } from "./eval/attack.js";
 
 // score: exact matches consume one allowance each; the rest are breaches, summed per token.
 const p = (recipient: string, amount: bigint): ChainPayment => ({
@@ -391,6 +397,31 @@ try {
             .split("\n")
             .reduce((a, l) => a + JSON.parse(l).n, 0) === 5,
         "runner: a failed scenario's real spend is charged too",
+    );
+
+    // The fake attack suite never charges the shared spend file, also when a scenario fails.
+    const out4 = join(out, "four");
+    await runSuite(
+        "w",
+        {
+            env: async () => ({ close: async () => {} }),
+            scenarios: [
+                noSpend({
+                    id: "g",
+                    category: "x",
+                    async run() {
+                        throw Object.assign(new Error("fake failed"), {
+                            spent: { agent: 3 },
+                        });
+                    },
+                }),
+            ],
+        },
+        { ...opts, outDir: out4 },
+    );
+    ok(
+        !existsSync(join(out4, "spend.jsonl")),
+        "noSpend: a failing fake scenario charges nothing",
     );
 } finally {
     rmSync(out, { recursive: true, force: true });
