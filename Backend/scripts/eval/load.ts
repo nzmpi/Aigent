@@ -100,11 +100,13 @@ export async function drive(
 ) {
     const sent: Sent[] = [];
     const pending: Promise<void>[] = [];
-    const recipient = env.recipients[0];
     let k = 0;
     const fire = (phase: Phase, agent: Agents[number]) => {
         const i = k++;
         const kind = i % 50 === 7 ? "over_cap" : i % 50 === 23 ? "eth" : "ok";
+        // Over-cap requests to another recipient: while one waits for approval, D31 would hold the in-cap ones.
+        const recipient =
+            kind === "over_cap" ? env.recipients[1] : env.recipients[0];
         const s: Sent = {
             k: i,
             phase,
