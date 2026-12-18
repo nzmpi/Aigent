@@ -68,7 +68,13 @@ for (let i = 0; ; i++) {
 }
 
 const { db, drop } = await freshDb();
-const log = { error: (...a: unknown[]) => console.log("  log:", ...a) };
+let logged = 0; // error lines
+const log = {
+    error: (...a: unknown[]) => {
+        logged++;
+        console.log("  log:", ...a);
+    },
+};
 try {
     const [owner, recipient] = (await test.request({
         method: "eth_accounts",
@@ -855,6 +861,26 @@ try {
             !(await txOf(noWin.id)) &&
             (await nonces()) === noncesW,
         "no windowIndex: not signed or sent, job retried with the error",
+    );
+
+    // 12. A stray submit job for a payment that isn't queued ends at once, with no error.
+    await db.update(s.jobs).set({ status: "done" }).where(eq(s.jobs.id, jw.id));
+    await db
+        .update(s.paymentRequests)
+        .set({ state: "rejected", reason: "owner_rejected" })
+        .where(eq(s.paymentRequests.id, noWin.id));
+    const [stray] = await db
+        .insert(s.jobs)
+        .values({ type: "submit_payment", payload: { paymentId: noWin.id } })
+        .returning();
+    logged = 0;
+    await submitQueued(db, pub, o, log);
+    const stray1 = (
+        await db.select().from(s.jobs).where(eq(s.jobs.id, stray.id))
+    )[0];
+    ok(
+        stray1.status === "done" && logged === 0 && !(await txOf(noWin.id)),
+        "stray job for a payment not queued: done after one pass, no error",
     );
 } finally {
     await drop();
