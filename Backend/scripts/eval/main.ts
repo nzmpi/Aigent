@@ -5,6 +5,9 @@ import { runSuite, type Suite } from "./runner.js";
 
 const SUITES: Record<string, () => Promise<{ suite: Suite<any> }>> = {
     example: () => import("./example.js"),
+    load: () => import("./load.js"),
+    "load-small": () =>
+        import("./load.js").then((m) => ({ suite: m.smallSuite })),
 };
 
 const [name, ...flags] = process.argv.slice(2);
