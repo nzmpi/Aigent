@@ -13,7 +13,7 @@ import {
 import { z } from "zod/v4";
 import { simulateApproval, typedIntent } from "./chain/account.js";
 import { AppError, errLog } from "./errors.js";
-import { ETH_ZERO, tokenInfo } from "./mcp.js";
+import { ETH_ZERO, tokenInfo } from "./tokens.js";
 import {
     approvalIntent,
     approve,
