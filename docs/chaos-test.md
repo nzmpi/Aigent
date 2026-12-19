@@ -49,7 +49,7 @@ A kill waits for that process's pending restart, so it never hits a process that
 
 ## Results
 
-These are from the final run. Three earlier full runs (with other burst reorg times) and nine `chaos-small` runs gave the same counts.
+These are from the final run. Three earlier full runs (with other burst reorg times) and ten `chaos-small` runs (six with this plan) gave the same counts.
 
 | Requests | Paid | Held (`over_payment_cap`) | Rejected (`token_not_allowed`) | Failed | Errors | Unaccounted or stuck |
 | --- | --- | --- | --- | --- | --- | --- |
