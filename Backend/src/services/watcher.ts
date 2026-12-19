@@ -150,9 +150,9 @@ export async function watchOnce(
     const to =
         safe < cursor + MAX_PASS_BLOCKS ? safe : cursor + MAX_PASS_BLOCKS;
     if (to > cursor) {
-        // shortcut: one getLogs over the whole range and with no address filter: every matching event of every
-        // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then chunk the
-        // range and split it: Transfer with address usdc + args.to = known accounts, AccountCreated with address
+        // shortcut: one getLogs per pass (up to MAX_PASS_BLOCKS) with no address filter: every matching event of every
+        // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then split it:
+        // Transfer with address usdc + args.to = known accounts, AccountCreated with address
         // factory, account events with address = known accounts.
         const logs = await client.getLogs({
             events: EVENTS,
