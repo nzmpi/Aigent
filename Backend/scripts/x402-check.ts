@@ -581,6 +581,74 @@ try {
         "recipient swap: refused, nothing paid to the new payTo",
     );
 
+    // payTo removed from the allowlist after an in-cap top-up: the retry signs nothing to it.
+    const removedTo = hd(5).address;
+    await send(acct, acctAbi, "setRecipients", [
+        [{ token: usdc, recipient: removedTo, allowed: true }],
+    ]);
+    const removedSrv = await start("honest", {
+        payTo: removedTo,
+        price: PRICE + 10n,
+    });
+    const allowsRemoved = async () =>
+        (
+            await db
+                .select()
+                .from(s.accountRecipients)
+                .where(
+                    eq(s.accountRecipients.recipient, removedTo.toLowerCase()),
+                )
+        ).length > 0;
+    await until(allowsRemoved);
+    const removedArgs = {
+        url: removedSrv.origin + "/g",
+        maxPrice: 100_000n,
+        idempotencyKey: "removed-pay-to",
+        purpose: "weather data for the report",
+    };
+    // waitMs 0: the call ends at the top-up, before settle.
+    const g1 = await payHttp(
+        db,
+        { ...d(), waitMs: 0 },
+        agent.id,
+        accRow.id,
+        removedArgs,
+        chainTime,
+    );
+    const removedConfirmed = await until(
+        async () =>
+            (
+                await db
+                    .select()
+                    .from(s.paymentRequests)
+                    .where(eq(s.paymentRequests.id, g1.payment!.id))
+            )[0].state === "confirmed",
+    );
+    const hotG = await bal(hot);
+    await send(acct, acctAbi, "setRecipients", [
+        [{ token: usdc, recipient: removedTo, allowed: false }],
+    ]);
+    await until(async () => !(await allowsRemoved()));
+    const g2 = await payHttp(
+        db,
+        d(),
+        agent.id,
+        accRow.id,
+        removedArgs,
+        chainTime,
+    );
+    ok(
+        removedConfirmed &&
+            !g1.paid &&
+            !g2.paid &&
+            g2.refused === "x402_pay_to_removed" &&
+            removedSrv.settled.length === 0 &&
+            (await bal(removedTo)) === 0n &&
+            (await bal(hot)) === hotG &&
+            hotG >= PRICE + 10n,
+        "payTo removed after the top-up: refused, nothing signed, the price stays in the hot wallet",
+    );
+
     // Resource mismatch: refused before any payment exists.
     const wrong = await start("wrong-resource");
     const nWrong = (await rows()).length;
@@ -889,7 +957,7 @@ try {
         { usdc: U, chainId, pw: PW },
         agent.id,
     );
-    const want = PRICE + 2n + (PRICE + 8n); // price raise and reorg leftovers
+    const want = PRICE + 2n + (PRICE + 8n) + (PRICE + 10n); // price raise, reorg and removed payTo leftovers
     ok(
         refunds.length === 1 &&
             refunds[0].amount === want &&

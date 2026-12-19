@@ -13,7 +13,12 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { randomBytes } from "node:crypto";
 import type { Address, PublicClient } from "viem";
-import { agents, paymentRequests, x402Auths } from "../db/schema.js";
+import {
+    accountRecipients,
+    agents,
+    paymentRequests,
+    x402Auths,
+} from "../db/schema.js";
 import { AppError } from "../errors.js";
 import {
     authTypedData,
@@ -377,6 +382,20 @@ async function settle(
                 return { done: a };
             return { busy: a };
         }
+        // In-cap (no owner signature): payTo was allowlisted only at intake. The owner may have removed it since.
+        if (!cur.ownerSig) {
+            const [allowed] = await tx
+                .select({ r: accountRecipients.recipient })
+                .from(accountRecipients)
+                .where(
+                    and(
+                        eq(accountRecipients.accountId, cur.accountId),
+                        eq(accountRecipients.token, cur.token),
+                        eq(accountRecipients.recipient, cur.x402PayTo!),
+                    ),
+                );
+            if (!allowed) return { removed: true };
+        }
         const [row] = await tx
             .insert(x402Auths)
             .values({
@@ -395,6 +414,13 @@ async function settle(
             refused: "x402_refunded",
             message:
                 "The owner sent this payment's price back to your account. Nothing was paid to the server. Do not retry it.",
+        };
+    if (claim.removed)
+        return {
+            payment: p,
+            paid: false,
+            refused: "x402_pay_to_removed",
+            message: `The owner removed ${p.x402PayTo} from the allowlist. Refused. The price stays in your payer wallet for this payment; nothing was paid to the server. Do not retry it.`,
         };
     if (claim.done)
         return {
