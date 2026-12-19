@@ -35,12 +35,9 @@ import {
     parseCap,
     recipientInput,
 } from "./policy.ts";
-import { Banner, Chip, Message, Pager, Spinner } from "./ui.tsx";
+import { avatar, Banner, Chip, Message, Pager, Spinner } from "./ui.tsx";
 import type { Wallet } from "./wallet.ts";
 
-const AVATARS = ["bg-info", "bg-warn", "bg-[#c4b5fd]", "bg-[#6b7280]"];
-const avatar = (name: string) =>
-    AVATARS[[...name].reduce((n, c) => n + c.codePointAt(0)!, 0) % 4];
 
 // Symbol and scale only from the pinned USDC and ETH, never from what the backend or the token says.
 const norm = (t: AgentToken): AgentToken => ({

@@ -83,6 +83,8 @@ Header links: Approvals, Agents, Payments (`#/approvals`, `#/agents`, `#/payment
 
 Before it asks for a signature, the page decodes the typed data and refuses it unless it is exactly an `AgentAccount` payment on the expected chain (`CHAIN` in `Dashboard/src/chain.ts`) and equals what is on the screen and has not changed since the page first showed it. A reload forgets what was shown: a changed payment then looks like a new one, and what is on the screen is still exactly what gets signed, so compare it each time. Through the wallet it also reads the chain id, the account's `owner()`, the token's symbol and decimals (which must match the pinned token), and the allowlist entry.
 
+For an x402 approval, the "Then pays" row is the backend's word and is not signed. The amount goes to the agent's payer wallet; the backend holds its key.
+
 It cannot check the agent's name, who a recipient is, that the backend hides no payment or warning, or a wallet whose own node lies. The balance, the simulation and the duplicate warning come from the backend.
 
 ### Try it with a real wallet
@@ -109,6 +111,8 @@ forge script script/DemoAgents.s.sol --rpc-url $RPC_URL --broadcast   # N demo a
 ```
 
 Output (gitignored, read by the backend later): `Foundry/deployments/anvil.json` (`chainId`, `usdc`, `factory`) and `Foundry/deployments/demo-agents.json` (`owner`, `nonce`, `accounts[]`, `agentIds[]`, `sessionKeys[]`). Each agent gets USDC and ETH, policies for USDC and ETH, two allowlisted recipients (mnemonic indices 2, 3) and a session key (index 10+i). Tunables (`N_AGENTS`, caps, funding, `AGENT_NONCE`) are listed in `Foundry/script/DemoAgents.s.sol`; bump `AGENT_NONCE` to deploy a fresh set on the same chain. A fresh anvil needs `Deploy` again.
+
+The factory's `deploy` is open to anyone, so a stranger can add empty accounts tied to an agent. No money is at risk, but `request_payment` without `account` then fails with "several accounts".
 
 ## LLM
 

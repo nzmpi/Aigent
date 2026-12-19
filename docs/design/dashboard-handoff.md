@@ -1,6 +1,5 @@
 # Aigent dashboard: handoff spec (approved 2026-12-10)
 
-Design: https://claude.ai/artifact/2do6nNbVh75SWnxvdbk4SS (private to the owner)
 Artboards: Approvals (Main), Agents, Payments, States. Source files stay in the design project (reference only, not code to copy).
 Stack: React + Vite + Tailwind 4 (per PLAN.md). Dark theme only. Sample data in the design is made up.
 

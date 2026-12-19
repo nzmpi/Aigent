@@ -214,3 +214,7 @@ export const UsdcBanner = ({ problem }: { problem?: "missing" | "invalid" }) =>
             <Banner tone="warn">{usdcWarning(problem)}</Banner>
         </div>
     ) : null;
+
+const AVATARS = ["bg-info", "bg-warn", "bg-[#c4b5fd]", "bg-[#6b7280]"];
+export const avatar = (name: string) =>
+    AVATARS[[...name].reduce((n, c) => n + c.codePointAt(0)!, 0) % 4];

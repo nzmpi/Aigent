@@ -438,7 +438,7 @@ export function PaymentCard({
                     )}
                 </Term>
                 {d.x402_pay_to && (
-                    <Term name="Then pays">
+                    <Term name="Then pays (backend's word, not signed)">
                         {/* x402 (M7): "To" is the agent's payer wallet, which passes the amount on to this server. */}
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono break-all">
@@ -450,6 +450,10 @@ export function PaymentCard({
                                 </Chip>
                             )}
                         </div>
+                        <p className="mt-1 text-xs text-muted">
+                            The amount goes to the agent's payer wallet; the
+                            backend holds its key.
+                        </p>
                         <p className="mt-1 text-xs text-muted">
                             x402 server, for this URL (agent's words):
                         </p>
