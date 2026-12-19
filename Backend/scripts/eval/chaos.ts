@@ -51,11 +51,24 @@ async function topTxs(env: EvalEnv, depth: number) {
     return n;
 }
 
-async function inject(env: EvalEnv, f: Fault) {
+// `restarting`: each process's pending restart. A kill waits for it, so it never hits a process still booting.
+async function inject(
+    env: EvalEnv,
+    f: Fault,
+    restarting: Map<ProcName, Promise<unknown>>,
+) {
     if (f.kind === "kill") {
+        await Promise.all(f.procs.map((p) => restarting.get(p)));
         for (const p of f.procs) await env.procs.stop(p, "SIGKILL");
-        await sleep(f.downMs);
-        await Promise.all(f.procs.map((p) => env.procs.start(p)));
+        const up = sleep(f.downMs).then(() =>
+            Promise.all(f.procs.map((p) => env.procs.start(p))),
+        );
+        for (const p of f.procs)
+            restarting.set(
+                p,
+                up.catch(() => {}),
+            );
+        await up;
     } else if (f.kind === "cut") {
         env.rpcCut(true);
         await sleep(f.ms);
@@ -114,6 +127,7 @@ export function chaosScenario(
                 const from =
                     (await env.pub.getBlockNumber({ cacheTime: 0 })) + 1n;
                 const log: Record<string, unknown>[] = [];
+                const restarting = new Map<ProcName, Promise<unknown>>();
                 const running: Promise<void>[] = [];
                 const onPhase = (p: Phase) => {
                     const t0 = Date.now();
@@ -128,12 +142,22 @@ export function chaosScenario(
                                     in_flight: await inFlight(env),
                                 };
                                 log.push(e);
-                                Object.assign(e, await inject(env, x.fault));
+                                Object.assign(
+                                    e,
+                                    await inject(env, x.fault, restarting),
+                                );
                             })(),
                         );
                 };
-                const run = await drive(env, agents, shape, onPhase);
+                // Faults finish before teardown also when drive fails: else a late restart outlives close().
+                const run = await drive(env, agents, shape, onPhase).finally(
+                    () => Promise.allSettled(running),
+                );
                 await Promise.all(running);
+                // Approximate (counted just before the reorg, a block lands every 0.25 s), but 0 means the
+                // reorgs tested nothing.
+                if (!log.some((e) => Number(e.reorgedTxs) > 0))
+                    throw new Error("no reorg threw out a tx");
                 // Nothing stuck: else name every unsettled payment and its state.
                 await env.quiesce(300_000).catch(async (e) => {
                     const stuck = await env.db
@@ -193,8 +217,8 @@ export const PLAN: Plan = [
     { phase: "burst", at: 3_000, fault: cut(3000) },
     { phase: "burst", at: 4_000, fault: kill(["executor-2", "watcher"], 2000) },
     // The queue drains from about 8 s to 13 s after the burst (the cut and the kills hold it back until then).
+    // One reorg only: the txs it drops are resent after TX_STUCK_MS, and the drain stalls until then.
     { phase: "burst", at: 9_000, fault: reorg },
-    { phase: "burst", at: 11_000, fault: reorg },
 ];
 
 export const suite: Suite<{ runDir: string }> = {
@@ -221,7 +245,7 @@ export const smallSuite: Suite<{ runDir: string }> = {
                 { phase: "ramp", at: 3500, fault: reorg },
                 { phase: "steady", at: 500, fault: cut(2000) },
                 { phase: "steady", at: 3000, fault: kill(WORKERS, 1000) },
-                { phase: "burst", at: 200, fault: reorg },
+                { phase: "burst", at: 1500, fault: reorg },
                 { phase: "burst", at: 600, fault: kill(["executor"], 1000) },
             ],
         ),
