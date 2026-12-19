@@ -9,10 +9,9 @@ import {
     x402Auths,
 } from "../db/schema.js";
 import type { Database } from "./intake.js";
+import { ETH_ZERO } from "../tokens.js";
 import { accountBalance } from "./ledger.js";
 import { CURSOR } from "./watcher.js";
-
-const ETH = "0x0000000000000000000000000000000000000000";
 
 export interface Drift {
     accountId: string;
@@ -58,7 +57,10 @@ export async function reconcileOnce(
                     blockNumber: block,
                 }),
             ],
-            [ETH, await client.getBalance({ address, blockNumber: block })],
+            [
+                ETH_ZERO,
+                await client.getBalance({ address, blockNumber: block }),
+            ],
         ];
         for (const [token, onchain] of chain) {
             const ledger = await accountBalance(db, a.id, token);

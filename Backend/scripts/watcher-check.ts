@@ -23,7 +23,11 @@ import { foundry } from "viem/chains";
 import * as s from "../src/db/schema.js";
 import { createKey } from "../src/services/keystore.js";
 import { accountBalance } from "../src/services/ledger.js";
-import { startWatcher, watchOnce } from "../src/services/watcher.js";
+import {
+    MAX_PASS_BLOCKS,
+    startWatcher,
+    watchOnce,
+} from "../src/services/watcher.js";
 import { freshDb, ok } from "./lib/harness.js";
 
 const ETH = "0x0000000000000000000000000000000000000000";
@@ -723,6 +727,21 @@ try {
         );
     ok(pu2.hardCeiling === "777", "replay keeps hard_ceiling");
     ok((await state(p1.id)).state === "confirmed", "replay keeps states");
+
+    // After downtime the cursor catches up in chunks of MAX_PASS_BLOCKS.
+    const cursorAt = async () =>
+        (await db.select().from(s.chainCursors))[0].block;
+    const c0 = await cursorAt();
+    await mine(Number(MAX_PASS_BLOCKS) + 10);
+    await tick();
+    const c1 = await cursorAt();
+    await tick();
+    ok(
+        c1 === c0 + MAX_PASS_BLOCKS &&
+            (await cursorAt()) ===
+                (await pub.getBlockNumber({ cacheTime: 0 })) - BigInt(CONF),
+        "long gap: one pass moves the cursor MAX_PASS_BLOCKS, the next one to safe",
+    );
 
     // The loop logs a node failure through errLog: which part, the cause, frames, no signature.
     const secret = "ab".repeat(65);

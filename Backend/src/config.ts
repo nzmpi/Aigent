@@ -32,8 +32,6 @@ const schema = z.object({
     // MCP server (M4): requests per minute per IP, checked before the API key.
     MCP_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(120),
     LLM_BASE_URL: z.url().default("http://127.0.0.1:11434/v1"),
-    // Set by the M4 benchmark.
-    LLM_MODEL: z.string().optional(),
     LLM_API_KEY: z.string().optional(),
     // AI check (M6) on the same host and key as LLM_*. Unset: no check. Prompt-guard model: scans the agent's text first.
     CHECK_LLM_MODEL: z.string().optional(),

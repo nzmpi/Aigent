@@ -38,8 +38,6 @@ export interface McpDeps {
     x402?: X402Deps;
 }
 
-export { ETH_ZERO, tokenInfo } from "./tokens.js";
-
 const ADDRESS = z
     .string()
     .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x address (40 hex chars)");
