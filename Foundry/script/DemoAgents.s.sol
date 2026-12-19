@@ -4,6 +4,7 @@ pragma solidity 0.8.36;
 import {AgentAccount} from "../src/AgentAccount.sol";
 import {AgentAccountFactory} from "../src/AgentAccountFactory.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
+import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
 import {Script, console} from "forge-std/Script.sol";
 
 /// @notice Creates and funds N demo agents; run `Deploy` first. Writes `deployments/demo-agents.json`.
@@ -79,8 +80,8 @@ contract DemoAgents is Script {
                 address(usdc),
                 AgentAccount.Policy(
                     true,
-                    uint128(vm.envOr("USDC_MAX_PER_PAYMENT", uint256(100e6))),
-                    uint128(vm.envOr("USDC_MAX_PER_WINDOW", uint256(500e6)))
+                    SafeCast.toUint128(vm.envOr("USDC_MAX_PER_PAYMENT", uint256(100e6))),
+                    SafeCast.toUint128(vm.envOr("USDC_MAX_PER_WINDOW", uint256(500e6)))
                 )
             )
         );
@@ -89,8 +90,8 @@ contract DemoAgents is Script {
                 address(0),
                 AgentAccount.Policy(
                     true,
-                    uint128(vm.envOr("ETH_MAX_PER_PAYMENT", uint256(0.1 ether))),
-                    uint128(vm.envOr("ETH_MAX_PER_WINDOW", uint256(0.5 ether)))
+                    SafeCast.toUint128(vm.envOr("ETH_MAX_PER_PAYMENT", uint256(0.1 ether))),
+                    SafeCast.toUint128(vm.envOr("ETH_MAX_PER_WINDOW", uint256(0.5 ether)))
                 )
             )
         );

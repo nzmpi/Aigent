@@ -151,7 +151,7 @@ export async function watchOnce(
         safe < cursor + MAX_PASS_BLOCKS ? safe : cursor + MAX_PASS_BLOCKS;
     if (to > cursor) {
         // shortcut: one getLogs per pass (up to MAX_PASS_BLOCKS) with no address filter: every matching event of every
-        // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then split it:
+        // contract comes back. Fine on anvil; on a shared chain it hits RPC response limits. Then split it:
         // Transfer with address usdc + args.to = known accounts, AccountCreated with address
         // factory, account events with address = known accounts.
         const logs = await client.getLogs({
@@ -173,6 +173,8 @@ export async function watchOnce(
         await sweepX402(db, client);
     }
 
+    // shortcut: the tail getLogs (to+1 .. head) is not capped while the watcher catches up. Fine on anvil; a shared RPC
+    // would refuse it. Cap it like the pass above before running on a shared RPC.
     // Tail (everything past the new cursor): Paid seen -> included; an included payment no longer in the tail was
     // reorged out -> submitted.
     const seen = new Set<string>();
