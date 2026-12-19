@@ -38,7 +38,6 @@ import {
 import { avatar, Banner, Chip, Message, Pager, Spinner } from "./ui.tsx";
 import type { Wallet } from "./wallet.ts";
 
-
 // Symbol and scale only from the pinned USDC and ETH, never from what the backend or the token says.
 const norm = (t: AgentToken): AgentToken => ({
     ...t,
