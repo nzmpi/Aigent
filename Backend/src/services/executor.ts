@@ -77,6 +77,8 @@ function key(db: Database, address: string, kind: KeyKind, pw?: string) {
 }
 
 // account address -> the valid session key with the latest expiry (several can be active, D18).
+// shortcut: reads every session key per account (keys x accounts RPC calls); fine with one shared key, use the
+// account's SessionKeyAdded logs when keys are per agent.
 const sessions = new Map<string, { key: string; expiry: bigint; at: number }>();
 async function sessionKey(
     db: Database,
@@ -118,6 +120,64 @@ async function signTx(signer: LocalAccount, chainId: number, t: TxFields) {
         value: 0n,
     });
     return { raw, hash: keccak256(raw) };
+}
+
+// Least recently used relayer not locked by another worker; undefined if all are.
+async function freeRelayer(tx: Database) {
+    const [rel] = await tx
+        .select()
+        .from(relayers)
+        .orderBy(asc(relayers.updatedAt))
+        .limit(1)
+        .for("update", { skipLocked: true });
+    return rel;
+}
+
+// Signs t with the relayer's key and records it in relayer_txs, in the caller's transaction. Returns the raw tx.
+async function recordTx(
+    db: Database,
+    tx: Database,
+    o: ExecOpts,
+    relayer: string,
+    t: TxFields,
+    paymentId?: string,
+) {
+    const signer = await key(db, relayer, "relayer", o.pw);
+    const { raw, hash } = await signTx(signer, o.chainId, t);
+    await tx.insert(relayerTxs).values({
+        relayer,
+        paymentId,
+        ...t,
+        maxFeePerGas: t.maxFeePerGas.toString(),
+        maxPriorityFeePerGas: t.maxPriorityFeePerGas.toString(),
+        hashes: [hash],
+        sentAt: new Date(),
+    });
+    return raw;
+}
+
+// recordTx at the relayer's next nonce, then bumps that nonce.
+async function sendFrom(
+    db: Database,
+    tx: Database,
+    o: ExecOpts,
+    rel: typeof relayers.$inferSelect,
+    t: Omit<TxFields, "nonce">,
+    paymentId?: string,
+) {
+    const raw = await recordTx(
+        db,
+        tx,
+        o,
+        rel.address,
+        { ...t, nonce: rel.nextNonce },
+        paymentId,
+    );
+    await tx
+        .update(relayers)
+        .set({ nextNonce: rel.nextNonce + 1n, updatedAt: sql`now()` })
+        .where(eq(relayers.address, rel.address));
+    return raw;
 }
 
 // Failures (already known, nonce too low, underpriced) are only logged: tendRelayers repairs from chain state.
@@ -277,12 +337,7 @@ async function claimOne(
                 await done();
                 return "done";
             }
-            const [rel] = await tx
-                .select()
-                .from(relayers)
-                .orderBy(asc(relayers.updatedAt))
-                .limit(1)
-                .for("update", { skipLocked: true });
+            const rel = await freeRelayer(tx);
             if (!rel) return "busy"; // all relayers locked by other workers; nothing written
 
             const window = now / 86_400n;
@@ -312,28 +367,14 @@ async function claimOne(
                           ),
                       ],
                   });
-            const t = {
-                to: ref.address,
-                data,
-                gas: PAY_GAS,
-                nonce: rel.nextNonce,
-                ...fees,
-            };
-            const signer = await key(db, rel.address, "relayer", o.pw);
-            const { raw, hash } = await signTx(signer, o.chainId, t);
-            await tx.insert(relayerTxs).values({
-                relayer: rel.address,
+            const raw = await sendFrom(
+                db,
+                tx,
+                o,
+                rel,
+                { to: ref.address, data, gas: PAY_GAS, ...fees },
                 paymentId,
-                ...t,
-                maxFeePerGas: t.maxFeePerGas.toString(),
-                maxPriorityFeePerGas: t.maxPriorityFeePerGas.toString(),
-                hashes: [hash],
-                sentAt: new Date(),
-            });
-            await tx
-                .update(relayers)
-                .set({ nextNonce: rel.nextNonce + 1n, updatedAt: sql`now()` })
-                .where(eq(relayers.address, rel.address));
+            );
             await tx
                 .update(paymentRequests)
                 .set({
@@ -488,12 +529,7 @@ export async function submitRefunds(
                     await done();
                     return null;
                 }
-                const [rel] = await tx
-                    .select()
-                    .from(relayers)
-                    .orderBy(asc(relayers.updatedAt))
-                    .limit(1)
-                    .for("update", { skipLocked: true });
+                const rel = await freeRelayer(tx);
                 if (!rel) return "empty" as const; // all relayers busy: next pass
                 const {
                     v,
@@ -501,7 +537,7 @@ export async function submitRefunds(
                     s: ss,
                     yParity,
                 } = parseSignature(r.r.signature as Hex);
-                const t = {
+                const raw = await sendFrom(db, tx, o, rel, {
                     to: r.r.token,
                     data: encodeFunctionData({
                         abi: USDC_3009_ABI,
@@ -519,27 +555,9 @@ export async function submitRefunds(
                         ],
                     }),
                     gas: REFUND_GAS,
-                    nonce: rel.nextNonce,
                     maxFeePerGas: fees.maxFeePerGas,
                     maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
-                };
-                const signer = await key(db, rel.address, "relayer", o.pw);
-                const { raw, hash } = await signTx(signer, o.chainId, t);
-                await tx.insert(relayerTxs).values({
-                    relayer: rel.address,
-                    ...t,
-                    maxFeePerGas: t.maxFeePerGas.toString(),
-                    maxPriorityFeePerGas: t.maxPriorityFeePerGas.toString(),
-                    hashes: [hash],
-                    sentAt: new Date(),
                 });
-                await tx
-                    .update(relayers)
-                    .set({
-                        nextNonce: rel.nextNonce + 1n,
-                        updatedAt: sql`now()`,
-                    })
-                    .where(eq(relayers.address, rel.address));
                 await done();
                 return raw;
             });
@@ -621,24 +639,16 @@ export async function tendRelayers(
             for (let nonce = mined; nonce < rel.nextNonce; nonce++) {
                 const r = rows.get(nonce);
                 if (!r) {
-                    const t = {
-                        to: a,
-                        data: "0x",
-                        gas: SELF_GAS,
-                        nonce,
-                        maxFeePerGas: cur.maxFeePerGas,
-                        maxPriorityFeePerGas: cur.maxPriorityFeePerGas,
-                    };
-                    const { raw, hash } = await signTx(signer, o.chainId, t);
-                    await tx.insert(relayerTxs).values({
-                        relayer: a,
-                        ...t,
-                        maxFeePerGas: t.maxFeePerGas.toString(),
-                        maxPriorityFeePerGas: t.maxPriorityFeePerGas.toString(),
-                        hashes: [hash],
-                        sentAt: new Date(),
-                    });
-                    raws.push(raw);
+                    raws.push(
+                        await recordTx(db, tx, o, a, {
+                            to: a,
+                            data: "0x",
+                            gas: SELF_GAS,
+                            nonce,
+                            maxFeePerGas: cur.maxFeePerGas,
+                            maxPriorityFeePerGas: cur.maxPriorityFeePerGas,
+                        }),
+                    );
                     continue;
                 }
                 if (Date.now() - r.sentAt.getTime() < o.stuckMs) continue;
