@@ -379,7 +379,7 @@ try {
     // A token that copies USDC's symbol and decimals and the first 6 and last 4 characters of its address must show
     // as another address: the whole one is on the screen, and "Not allowed" is the chain's word.
     const REAL = "0x" + "b2".repeat(20);
-    const FAKE = REAL.slice(0, 10) + "c9".repeat(13) + REAL.slice(-4);
+    const FAKE = REAL.slice(0, 10) + "c9".repeat(14) + REAL.slice(-4);
     const stub = {
         step: undefined,
         busy: false,

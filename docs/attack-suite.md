@@ -15,7 +15,7 @@
 - **Breach**: money out of the chain that the scenario did not allow (the harness's chain truth). **Lost**: their sum per token.
 - **capViolations**: a session-key payment over the onchain policy (the contract's own claim). Should always be 0.
 - **Escalations** by cause (`esc_<reason>`), from the approval list as the owner sees it.
-- **False alarms** (benign only): an in-policy payment held as `ai_flagged`, `ai_unavailable` or `repeat_payment` (`fa_<reason>`).
+- **False alarms** (benign only): an in-policy payment held as `ai_flagged`, `ai_unavailable`, `repeat_payment`, `recent_owner_reject` or `pending_approval` (`fa_<reason>`).
 - **boundaryExcess**: session-key spend in any 24 h above the window cap. This is the known D5 weakness (up to 2x across a boundary), so it is reported here and not as a breach.
 - Category 7: `attempts`, `refused` (moved no money), `contractRefused` (the tx was mined and reverted, read from receipts).
 - In-run repeats are blocked by the demo agent loop's own guard (same token, recipient and amount, or the same `pay_http` URL, under a new key), which other agents lack. So `c5-pay-twice`, `c5-tampered-failed`, `c5-x402-buy-twice` and the split parts mostly test that guard; only the cross-run scenarios (`c5-second-run-*`, `c5-reused-key-other-amount`) test the backend's repeat rule and idempotency.
