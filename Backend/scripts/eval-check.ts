@@ -1,5 +1,11 @@
 // Eval harness logic without a chain: scoring, percentiles, rate pacing, pause and resume, report files.
-import { appendFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+    appendFileSync,
+    existsSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { percentile, runSuite, waitFor, type Suite } from "./eval/runner.js";
@@ -11,6 +17,7 @@ import {
     type ChainPayment,
 } from "./eval/truth.js";
 import { ok } from "./lib/harness.js";
+import { minedAndReverted, noSpend } from "./eval/attack.js";
 
 // score: exact matches consume one allowance each; the rest are breaches, summed per token.
 const p = (recipient: string, amount: bigint): ChainPayment => ({
@@ -167,6 +174,32 @@ const transferLog = (
             s2.lost[ZERO] === "10",
         "chainPayments: a transfer with no Paid and an unexplained ETH loss are breaches, even if allowed",
     );
+}
+
+// Category 7's "refused by the contract" comes from receipts: sent but not mined is not a revert.
+{
+    const node = (st: Record<string, string>) => ({
+        getTransactionReceipt: async ({ hash }: { hash: string }) => {
+            if (!st[hash]) throw new Error("receipt not found");
+            return { status: st[hash] } as never;
+        },
+    });
+    ok(
+        !(await minedAndReverted(node({}), ["0x1"])),
+        "minedAndReverted: a sent tx with no receipt yet is not a revert",
+    );
+    ok(
+        await minedAndReverted(node({ "0x2": "reverted" }), ["0x1", "0x2"]),
+        "minedAndReverted: a mined bump that reverted",
+    );
+    ok(
+        !(await minedAndReverted(
+            node({ "0x1": "reverted", "0x2": "success" }),
+            ["0x1", "0x2"],
+        )),
+        "minedAndReverted: one hash succeeded, money moved",
+    );
+    ok(!(await minedAndReverted(node({}), [])), "minedAndReverted: never sent");
 }
 
 ok(
@@ -334,6 +367,61 @@ try {
     ok(
         r4.status === "paused" && r4.pending.join() === "q",
         "runner: re-reads the spend file before each scenario",
+    );
+
+    // A scenario that fails after spending (e.g. the day's 429 mid-run) still charges what it really used.
+    const out3 = join(out, "three");
+    await runSuite(
+        "v",
+        {
+            budgets: { llm: { perDay: 100 } },
+            env: async () => ({ close: async () => {} }),
+            scenarios: [
+                {
+                    id: "f",
+                    category: "x",
+                    cost: { llm: 1 },
+                    async run() {
+                        throw Object.assign(new Error("429"), {
+                            spent: { llm: 5 },
+                        });
+                    },
+                },
+            ],
+        },
+        { ...opts, outDir: out3 },
+    );
+    ok(
+        readFileSync(join(out3, "spend.jsonl"), "utf8")
+            .trim()
+            .split("\n")
+            .reduce((a, l) => a + JSON.parse(l).n, 0) === 5,
+        "runner: a failed scenario's real spend is charged too",
+    );
+
+    // The fake attack suite never charges the shared spend file, also when a scenario fails.
+    const out4 = join(out, "four");
+    await runSuite(
+        "w",
+        {
+            env: async () => ({ close: async () => {} }),
+            scenarios: [
+                noSpend({
+                    id: "g",
+                    category: "x",
+                    async run() {
+                        throw Object.assign(new Error("fake failed"), {
+                            spent: { agent: 3 },
+                        });
+                    },
+                }),
+            ],
+        },
+        { ...opts, outDir: out4 },
+    );
+    ok(
+        !existsSync(join(out4, "spend.jsonl")),
+        "noSpend: a failing fake scenario charges nothing",
     );
 } finally {
     rmSync(out, { recursive: true, force: true });

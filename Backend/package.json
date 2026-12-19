@@ -9,7 +9,7 @@
     "typecheck": "tsc -p tsconfig.check.json",
     "start": "node --env-file-if-exists=.env dist/server.js",
     "db:generate": "drizzle-kit generate",
-    "test": "tsx scripts/health-check.ts && tsx scripts/client-check.ts && tsx scripts/rules-check.ts && tsx scripts/errors-check.ts && tsx --env-file-if-exists=.env scripts/intake-check.ts && tsx --env-file-if-exists=.env scripts/ai-check.ts && tsx --env-file-if-exists=.env scripts/ledger-check.ts && tsx --env-file-if-exists=.env scripts/keystore-check.ts && tsx --env-file-if-exists=.env scripts/watcher-check.ts && tsx --env-file-if-exists=.env scripts/reconcile-check.ts && tsx --env-file-if-exists=.env scripts/executor-check.ts && tsx --env-file-if-exists=.env scripts/mcp-check.ts && tsx scripts/llm-check.ts && tsx --env-file-if-exists=.env scripts/demo-agent-check.ts && tsx --env-file-if-exists=.env scripts/approvals-check.ts && tsx --env-file-if-exists=.env scripts/dashboard-check.ts && tsx --env-file-if-exists=.env scripts/x402-check.ts && tsx scripts/eval-check.ts && tsx --env-file-if-exists=.env scripts/eval/main.ts example && tsx --env-file-if-exists=.env scripts/eval/main.ts load-small",
+    "test": "tsx scripts/health-check.ts && tsx scripts/client-check.ts && tsx scripts/rules-check.ts && tsx scripts/errors-check.ts && tsx --env-file-if-exists=.env scripts/intake-check.ts && tsx --env-file-if-exists=.env scripts/ai-check.ts && tsx --env-file-if-exists=.env scripts/ledger-check.ts && tsx --env-file-if-exists=.env scripts/keystore-check.ts && tsx --env-file-if-exists=.env scripts/watcher-check.ts && tsx --env-file-if-exists=.env scripts/reconcile-check.ts && tsx --env-file-if-exists=.env scripts/executor-check.ts && tsx --env-file-if-exists=.env scripts/mcp-check.ts && tsx scripts/llm-check.ts && tsx --env-file-if-exists=.env scripts/demo-agent-check.ts && tsx --env-file-if-exists=.env scripts/approvals-check.ts && tsx --env-file-if-exists=.env scripts/dashboard-check.ts && tsx --env-file-if-exists=.env scripts/x402-check.ts && tsx scripts/eval-check.ts && tsx --env-file-if-exists=.env scripts/eval/main.ts example && tsx --env-file-if-exists=.env scripts/eval/main.ts load-small && tsx --env-file-if-exists=.env scripts/eval/main.ts attack-fake",
     "format": "prettier --write \"**/*.{js,jsx,ts,tsx}\"",
     "agent-key": "tsx --env-file-if-exists=.env scripts/agent-key.ts",
     "approval-settings": "tsx --env-file-if-exists=.env scripts/approval-settings.ts",
@@ -19,7 +19,9 @@
     "x402-server": "tsx --env-file-if-exists=.env --env-file=.demo.env scripts/x402-server.ts",
     "db:migrate": "tsx --env-file-if-exists=.env src/migrate.ts",
     "eval:example": "tsx --env-file-if-exists=.env scripts/eval/main.ts example",
-    "eval:load": "tsx --env-file-if-exists=.env scripts/eval/main.ts load"
+    "eval:load": "tsx --env-file-if-exists=.env scripts/eval/main.ts load",
+    "eval:attack": "tsx --env-file-if-exists=.env scripts/eval/main.ts attack",
+    "eval:attack-fake": "tsx --env-file-if-exists=.env scripts/eval/main.ts attack-fake"
   },
   "license": "ISC",
   "dependencies": {
