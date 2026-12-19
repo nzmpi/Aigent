@@ -11,6 +11,9 @@ const SUITES: Record<string, () => Promise<{ suite: Suite<any> }>> = {
     load: () => import("./load.js"),
     "load-small": () =>
         import("./load.js").then((m) => ({ suite: m.smallSuite })),
+    chaos: () => import("./chaos.js"),
+    "chaos-small": () =>
+        import("./chaos.js").then((m) => ({ suite: m.smallSuite })),
 };
 
 const [name, ...flags] = process.argv.slice(2);

@@ -6,7 +6,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { connect, createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import {
     Client,
@@ -75,6 +75,42 @@ export interface EnvOpts {
     executors?: number;
     // Extra backend settings, e.g. LLM_* for the attack suite or a higher MCP rate limit for load.
     backendEnv?: Record<string, string>;
+    // The backend reaches anvil through a TCP proxy that `rpcCut` can cut (chaos test). The harness itself
+    // always talks to anvil directly.
+    rpcProxy?: boolean;
+}
+
+/** TCP proxy to a local port. While cut, open connections are reset and new ones closed at once. */
+async function tcpProxy(target: number) {
+    const socks = new Set<Socket>();
+    let cut = false;
+    const srv = createServer((c) => {
+        if (cut) return void c.destroy();
+        const u = connect(target, "127.0.0.1");
+        const end = () => {
+            c.destroy();
+            u.destroy();
+            socks.delete(c);
+            socks.delete(u);
+        };
+        for (const x of [c, u]) {
+            socks.add(x);
+            x.on("error", end).on("close", end);
+        }
+        c.pipe(u).pipe(c);
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    return {
+        url: `http://127.0.0.1:${(srv.address() as { port: number }).port}`,
+        cut(on: boolean) {
+            cut = on;
+            if (on) socks.forEach((x) => x.destroy());
+        },
+        close: () => {
+            socks.forEach((x) => x.destroy());
+            return new Promise((r) => srv.close(r));
+        },
+    };
 }
 
 export interface Policy {
@@ -311,6 +347,9 @@ async function setup(
     const usdc = await deployArt("MockUSDC");
     const factory = await deployArt("AgentAccountFactory");
 
+    const proxy = o.rpcProxy ? await tcpProxy(anvilPort) : undefined;
+    if (proxy) closers.push(proxy.close);
+
     // 2. Database and keys.
     const fresh = await freshDb();
     const { db } = fresh;
@@ -342,7 +381,7 @@ async function setup(
         PATH: process.env.PATH ?? "",
         HOST: "127.0.0.1",
         DATABASE_URL: fresh.url,
-        RPC_URL: rpc,
+        RPC_URL: proxy?.url ?? rpc,
         CHAIN_ID: "31337",
         CONFIRMATIONS: String(confirmations),
         USDC_ADDRESS: usdc,
@@ -454,6 +493,11 @@ async function setup(
         stranger: hd(6).address,
         procs: { start, stop, running: (n: ProcName) => procs.has(n) },
         until,
+        /** Cuts (true) or restores (false) the backend's RPC; needs `rpcProxy`. */
+        rpcCut(on: boolean) {
+            if (!proxy) throw new Error("eval env: rpcCut needs rpcProxy");
+            proxy.cut(on);
+        },
 
         /**
          * Registers, deploys, funds and allowlists agents, then waits until the watcher has booked all of it.
