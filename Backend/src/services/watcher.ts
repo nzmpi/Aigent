@@ -18,6 +18,7 @@ import {
     relayerTxs,
 } from "../db/schema.js";
 import { errLog } from "../errors.js";
+import { ETH_ZERO } from "../tokens.js";
 import { release, type Database } from "./intake.js";
 import { reconcileOnce } from "./reconcile.js";
 import { sweepX402 } from "./x402Final.js";
@@ -41,8 +42,9 @@ const EVENTS = parseAbi([
 const PAID = EVENTS.filter((e) => e.name === "Paid");
 const CREATED = EVENTS.find((e) => e.name === "AccountCreated")!;
 const TRANSFER = EVENTS.find((e) => e.name === "Transfer")!;
-const ETH = "0x0000000000000000000000000000000000000000";
 export const CURSOR = "watcher";
+// Most blocks one pass finalizes: after downtime the cursor catches up in chunks, and an RPC error repeats one chunk.
+export const MAX_PASS_BLOCKS = 2000n;
 
 interface Ctx {
     db: Database;
@@ -145,7 +147,9 @@ export async function watchOnce(
     const c: Ctx = { db, client, known, born, usdc, factory };
     if (cursor >= o.fromBlock) await backfill(c, o.fromBlock, cursor);
 
-    if (safe > cursor) {
+    const to =
+        safe < cursor + MAX_PASS_BLOCKS ? safe : cursor + MAX_PASS_BLOCKS;
+    if (to > cursor) {
         // shortcut: one getLogs over the whole range and with no address filter: every matching event of every
         // contract comes back. Fine on anvil; on a shared chain (M9) it hits RPC response limits. Then chunk the
         // range and split it: Transfer with address usdc + args.to = known accounts, AccountCreated with address
@@ -153,28 +157,29 @@ export async function watchOnce(
         const logs = await client.getLogs({
             events: EVENTS,
             fromBlock: cursor + 1n,
-            toBlock: safe,
+            toBlock: to,
         });
         for (const l of logs) await applyFinal(c, l);
-        await failReverted(db, client, known, cursor + 1n, safe);
-        await failLapsed(db, client, safe);
+        await failReverted(db, client, known, cursor + 1n, to);
+        await failLapsed(db, client, to);
         await db
             .insert(chainCursors)
-            .values({ name: CURSOR, block: safe })
+            .values({ name: CURSOR, block: to })
             .onConflictDoUpdate({
                 target: chainCursors.name,
-                set: { block: safe, updatedAt: sql`now()` },
+                set: { block: to, updatedAt: sql`now()` },
             });
         // x402 (M7): late settles and refunds, final at the new cursor.
         await sweepX402(db, client);
     }
 
-    // Tail: Paid seen -> included; an included payment no longer in the tail was reorged out -> submitted.
+    // Tail (everything past the new cursor): Paid seen -> included; an included payment no longer in the tail was
+    // reorged out -> submitted.
     const seen = new Set<string>();
-    if (head > safe) {
+    if (head > to) {
         const logs = await client.getLogs({
             events: PAID,
-            fromBlock: safe < 0n ? 0n : safe + 1n,
+            fromBlock: to < 0n ? 0n : to + 1n,
             toBlock: head,
         });
         for (const l of logs) {
@@ -266,7 +271,7 @@ async function bookPreDeploy(
     const fund = (sourceKey: string, token: string, amount: bigint) =>
         postFunding(c.db, { sourceKey, accountId, token, amount });
     await fund(key + ":usdc", c.usdc, usdcBal);
-    await fund(key + ":eth", ETH, ethBal);
+    await fund(key + ":eth", ETH_ZERO, ethBal);
     // shortcut: ETH sent to the address earlier in the deploy block emits nothing and is not booked; reconciliation shows it.
     const early = await c.client.getLogs({
         address: c.usdc as Address,
@@ -362,7 +367,7 @@ async function applyFinal(c: Ctx, l: EventLog) {
             await postFunding(db, {
                 sourceKey,
                 accountId,
-                token: ETH,
+                token: ETH_ZERO,
                 amount: l.args.amount!,
             });
             return;
@@ -512,7 +517,7 @@ async function failReverted(
     }
 }
 
-// Submitted payments with no Paid up to `safe`, once that block is past their signed deadline: they can never pay
+// Submitted payments with no Paid up to `safe` (the new cursor), once that block is past their signed deadline: they can never pay
 // now, so they fail and release their reservation (D9). In SQL a missing deadline is never past.
 async function failLapsed(db: Database, client: PublicClient, safe: bigint) {
     const { timestamp } = await client.getBlock({ blockNumber: safe });
