@@ -41,11 +41,11 @@ Plan of the full run:
 
 The burst has one reorg only. The txs it drops are sent again after `TX_STUCK_MS`, and the drain stalls until then. An earlier plan had a second reorg 2 s later, and it threw out 0 txs.
 
-"Txs reorged out" is counted just before `anvil_reorg` runs, and a block lands every 0.25 s, so the count is approximate. The run fails if no reorg threw out a tx.
+"Txs reorged out" is counted just before `anvil_reorg` runs, and a block lands every 0.25 s, so the count is approximate. The run fails if no reorg threw out a tx, or if any reorg in the burst drain threw out none.
 
 A kill waits for that process's pending restart, so it never hits a process that is still starting.
 
-`chaos-small` has one fault of each kind in the ramp and steady phases, plus a reorg and an executor kill in the drain. Its drain reorg threw out 13-36 txs in 5 runs.
+`chaos-small` has one fault of each kind in the ramp and steady phases, plus a reorg and an executor kill in the drain. Its drain reorg threw out 3-36 txs in 14 runs. A reorg waits up to 3 s for txs in the top blocks, so a slow machine does not make it miss them.
 
 ## Results
 

@@ -75,7 +75,12 @@ async function inject(
         env.rpcCut(false);
     } else {
         // anvil_reorg exists in anvil 1.5.1: it replaces the top `depth` blocks with new (here empty) ones.
-        const txs = await topTxs(env, f.depth);
+        // Waits (up to 3 s) until the top blocks hold txs, so the reorg hits some even on a slow machine.
+        let txs = await topTxs(env, f.depth);
+        for (let i = 0; !txs && i < 30; i++) {
+            await sleep(100);
+            txs = await topTxs(env, f.depth);
+        }
         const r = await fetch(env.rpc, {
             method: "POST",
             headers: { "content-type": "application/json" },
@@ -131,23 +136,26 @@ export function chaosScenario(
                 const running: Promise<void>[] = [];
                 const onPhase = (p: Phase) => {
                     const t0 = Date.now();
-                    for (const x of plan.filter((x) => x.phase === p))
-                        running.push(
-                            (async () => {
-                                await sleep(x.at);
-                                const e: Record<string, unknown> = {
-                                    phase: p,
-                                    at_ms: Date.now() - t0,
-                                    fault: describe(x.fault),
-                                    in_flight: await inFlight(env),
-                                };
-                                log.push(e);
-                                Object.assign(
-                                    e,
-                                    await inject(env, x.fault, restarting),
-                                );
-                            })(),
-                        );
+                    for (const x of plan.filter((x) => x.phase === p)) {
+                        const f = (async () => {
+                            await sleep(x.at);
+                            const e: Record<string, unknown> = {
+                                phase: p,
+                                at_ms: Date.now() - t0,
+                                fault: describe(x.fault),
+                                in_flight: await inFlight(env),
+                            };
+                            log.push(e);
+                            Object.assign(
+                                e,
+                                await inject(env, x.fault, restarting),
+                            );
+                        })();
+                        // Handled now, so a fault error during drive is not an unhandled rejection that kills
+                        // the run before close(); the Promise.all below still fails the run on it.
+                        f.catch(() => {});
+                        running.push(f);
+                    }
                 };
                 // Faults finish before teardown also when drive fails: else a late restart outlives close().
                 const run = await drive(env, agents, shape, onPhase).finally(
@@ -158,6 +166,14 @@ export function chaosScenario(
                 // reorgs tested nothing.
                 if (!log.some((e) => Number(e.reorgedTxs) > 0))
                     throw new Error("no reorg threw out a tx");
+                // Each drain reorg must hit txs too: the ramp reorg alone would pass the check above.
+                const drain = log.filter(
+                    (e) => e.phase === "burst" && "reorgedTxs" in e,
+                );
+                if (drain.some((e) => !(Number(e.reorgedTxs) > 0)))
+                    throw new Error(
+                        `a drain reorg threw out no tx: ${JSON.stringify(drain)}`,
+                    );
                 // Nothing stuck: else name every unsettled payment and its state.
                 await env.quiesce(300_000).catch(async (e) => {
                     const stuck = await env.db
