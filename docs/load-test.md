@@ -66,7 +66,7 @@ These are from the final run. No other test or eval stack was running during it 
 
 The checks below are taken from the chain, not from our database:
 - 2,544 payments on chain, one for each paid request.
-- 0 breaches and chain payments = paid requests (so 0 double payments; the contract's `used[requestId]` also blocks a repeat): no transfer without exactly one matching paid request.
+- 0 breaches and chain payments = paid requests: no transfer without a matching paid request. 0 double payments: the contract's `used[requestId]` blocks a repeat.
 - 0 cap violations: every session-key payment was within the account's onchain policy at its own block.
 - 0 paid requests missing on chain.
 - 0 ledger drift: reconcile, USDC and ETH, at the confirmed block.

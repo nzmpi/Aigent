@@ -281,8 +281,8 @@ export async function settle(
         l.confirmed.push(r.updatedAt.getTime() - s.t);
     }
 
-    // Money: every chain payment must match one paid request (a second payment of one request would be a
-    // breach), and session-key payments must keep the onchain caps.
+    // Money: every chain payment must match one paid request by account, recipient and amount (not request ID;
+    // the contract's used[requestId] blocks a repeat), and session-key payments must keep the onchain caps.
     const allowed = sent
         .filter(
             (s) => s.paymentId && rows.get(s.paymentId)?.state === "confirmed",

@@ -56,7 +56,7 @@ These are from the final run. Three earlier full runs (with other burst reorg ti
 | 2,650 | 2,544 | 53 | 53 | 0 | 0 | 0 |
 
 The checks below are taken from the chain:
-- **0 double payments.** There are 2,544 payments on chain, one for each paid request. No request ID was paid twice: the contract's `used[requestId]` blocks a repeat, and breaches = 0 with chain payments = paid requests proves it.
+- **0 double payments.** There are 2,544 payments on chain, one for each paid request. No request ID was paid twice: the contract's `used[requestId]` blocks a repeat. On chain, breaches = 0 and chain payments = paid requests: no transfer without a matching paid request.
 - **0 breaches and 0 cap violations.**
 - **0 ledger drift.** Reconcile checked USDC and ETH at the confirmed block.
 - **Every request reached its expected state.** Nothing was left in `received`, `queued`, `submitted` or `included`. If a request were stuck, the test would fail and list every stuck request with its state and reason.
