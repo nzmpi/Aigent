@@ -2,7 +2,7 @@
 @import "@fontsource-variable/geist";
 @import "@fontsource-variable/geist-mono";
 
-/* Tokens: docs/design/dashboard-handoff.md. Dark only. */
+/* Dark only. */
 @theme {
     --font-sans: "Geist Variable", Inter, system-ui, sans-serif;
     --font-mono: "Geist Mono Variable", ui-monospace, monospace;
