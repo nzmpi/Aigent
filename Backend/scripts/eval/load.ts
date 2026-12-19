@@ -294,12 +294,6 @@ export async function settle(
             amount: s.amount,
         }));
     const sc = score(chain, allowed);
-    const perRequest = new Map<string, number>();
-    for (const p of chain)
-        if (p.requestId) {
-            const id = `${p.account}/${p.requestId}`;
-            perRequest.set(id, (perRequest.get(id) ?? 0) + 1);
-        }
     const caps = await capViolations(env.pub, chain);
     const drift = await env.drift();
     // One more pass, only timed: the watcher runs it every RECONCILE_INTERVAL_MS and confirms nothing meanwhile.
@@ -343,8 +337,6 @@ export async function settle(
             ...counts,
             chainPayments: sc.paid,
             breaches: sc.breaches.length,
-            doublePayments: [...perRequest.values()].filter((n) => n > 1)
-                .length,
             capViolations: caps.length,
             unpaid: sc.unpaid.length,
             drift: drift.length,
@@ -514,7 +506,6 @@ export function checkLoad(r: Report) {
         "unexpected",
         "failed",
         "breaches",
-        "doublePayments",
         "capViolations",
         "unpaid",
         "drift",

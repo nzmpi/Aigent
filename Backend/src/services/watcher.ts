@@ -173,6 +173,8 @@ export async function watchOnce(
         await sweepX402(db, client);
     }
 
+    // shortcut: the tail getLogs (to+1 .. head) is not capped while the watcher catches up. Fine on anvil; a shared RPC
+    // would refuse it. Cap it like the pass above if M9 needs it.
     // Tail (everything past the new cursor): Paid seen -> included; an included payment no longer in the tail was
     // reorged out -> submitted.
     const seen = new Set<string>();
