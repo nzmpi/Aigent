@@ -188,6 +188,8 @@ try {
         x402.includes("Then pays") &&
             x402.includes("0x" + "ab".repeat(20)) &&
             x402.includes("Not on the allowlist") &&
+            x402.includes("not signed") &&
+            x402.includes("backend holds its key") &&
             x402.includes("/&lt;b&gt;x&lt;/b&gt;") &&
             !x402.includes("<b>"),
         "x402: server and its allowlist state shown, URL as plain text",

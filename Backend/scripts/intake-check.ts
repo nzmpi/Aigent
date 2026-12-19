@@ -176,13 +176,14 @@ try {
         intakePayment(db, req({ amount: 0n }), W),
         "zero amount: 400",
     );
+    const [other] = await db
+        .insert(s.agents)
+        .values({ agentId: "0x" + "cd".repeat(32), name: "other" })
+        .returning();
     await rejects(
-        intakePayment(
-            db,
-            req({ agentId: "00000000-0000-0000-0000-000000000000" }),
-            W,
-        ),
+        intakePayment(db, req({ agentId: other.id }), W),
         "account of another agent: 404",
+        "not_found",
     );
     const inDb = await db
         .select()
