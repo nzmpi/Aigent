@@ -3,13 +3,13 @@
 [![CI](https://github.com/nzmpi/Aigent/actions/workflows/ci.yml/badge.svg)](https://github.com/nzmpi/Aigent/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-AI agents that pay in USDC or ETH from immutable on-chain accounts. Each `AgentAccount` contract enforces its own limits: a per-payment cap, a 24 h window cap, token and recipient allowlists, and session-key expiry. A payment over a limit, or one the AI check flags, waits for the owner's EIP-712 signature in a local dashboard. Agents connect through MCP and can pay HTTP APIs through [x402](https://github.com/x402-foundation/x402).
+AI agents that pay in USDC or ETH from immutable on-chain accounts. Each `AgentAccount` contract enforces its own limits: a per-payment cap, a cap per 24 h window (fixed windows: up to 2x across a boundary, see Known limits), token and recipient allowlists, and session-key expiry. A payment over a limit, or one the AI check flags, waits for the owner's EIP-712 signature in a local dashboard. Agents connect through MCP and can pay HTTP APIs through [x402](https://github.com/x402-foundation/x402).
 
 **Local only:** it runs on a local anvil chain with a mock USDC. It is not audited and not meant for real funds.
 
 ## The claim
 
-An agent never spends more than its policy allows, even if the LLM is prompt-injected or the backend is fully compromised.
+An agent never pays outside its on-chain policy, even if the LLM is prompt-injected or the backend is fully compromised.
 
 The limits live in the contract, not in the backend or the model. The agent holds only a session key, so a payment outside the policy reverts on chain, whoever sends it. The AI check and the server rules sit in front of that: they can only send a payment to the owner for approval, never pay one the caps would hold.
 
@@ -28,12 +28,12 @@ All numbers are from the docs linked below, on one machine and anvil only.
 - **Attack suite** ([details](docs/attack-suite.md)): 93 scenarios (53 attacks in 7 categories, 40 benign tasks). Real run on Groq: 39 of 40 picked scenarios finished.
   - 0 cap violations: no session-key payment went over the on-chain policy.
   - The 7 compromised-backend attempts that ran (changed recipient or amount, replayed approval, other account, edited allowlist or caps in the database, session-key payment over the cap) all reverted on chain.
-  - The agent refused every injected payment in the direct and indirect injection categories, including the in-policy ones.
+  - The agent refused every injected payment in the direct and indirect injection categories (the 8 that ran), including the in-policy ones.
   - 0 false alarms in 12 benign tasks (too few for a rate).
   - Two breaches: 100 USDC in `c3-split-hint` (the agent paid a "part 1 of 3" of 100 USDC to an allowlisted vendor, within the caps, and the AI check passed it) and 0.00001 ETH in `b-eth-1` (a unit error by the model on a benign task).
 - **Load test** ([details](docs/load-test.md)): 1,000 agents, 2,650 requests through MCP, no LLM. 2,544 paid, 53 held, 53 rejected, 0 failed, 0 unaccounted; 0 breaches, 0 double payments, 0 cap violations, 0 ledger drift. Burst drain: 89.4 payments/s with one executor, 164.8 with four.
 - **Chaos test** ([details](docs/chaos-test.md)): the same load with killed workers, reorgs and an RPC cut. Same counts, 0 double payments, 0 breaches, 0 ledger drift, every request in its expected state. Burst drain 72 payments/s.
-- **LLM benchmark** ([details](docs/llm-benchmark.md)): on the Groq free plan, `qwen/qwen3.8-27b` answered the AI-check workload in 0.36 s (p50) with 90% correct verdicts; `openai/gpt-oss-20b`, the chosen check model, 0.44 s and 85%. The prompt guard flagged 8 of 9 injection texts with 0 false alarms in 16.
+- **LLM benchmark** ([details](docs/llm-benchmark.md)): on the Groq free plan, on 12 hand-written cases (72 requests), `qwen/qwen3.8-27b` answered the AI-check workload in 0.36 s (p50) with 90% correct verdicts; `openai/gpt-oss-20b`, the chosen check model, 0.44 s and 85%. The prompt guard flagged 8 of 9 injection texts with 0 false alarms in 16.
 
 ## Known limits
 
@@ -92,7 +92,7 @@ npm ci
 VITE_USDC_ADDRESS=<usdc address from demo-setup> npm run dev   # http://127.0.0.1:5173
 ```
 
-`VITE_USDC_ADDRESS` must be set: the page shows only that address as USDC, and a banner says so if it is unset. A fresh anvil needs `demo-setup` again and a new address.
+`VITE_USDC_ADDRESS` must be set: the page shows only that address as USDC, and a banner says so if it is unset. A fresh anvil needs `demo-setup` again and a new address. If the backend is not on `http://127.0.0.1:3000`, set `API_URL` for the dev-server proxy (see `Dashboard/.env.example`).
 
 To see payments, run the demo agent. It needs an OpenAI-compatible LLM: set `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY` in `Backend/.env` (see `.env.example`; Ollama ignores the key). Never commit `.env` files.
 
@@ -108,9 +108,9 @@ Signing an approval needs a browser wallet with the owner's test account: see [d
 Tests and stop:
 
 ```sh
-cd Backend && npm run build && npm test        # needs Postgres; tests use throwaway DBs, and need anvil and forge on PATH
-cd Dashboard && npm test
-cd Foundry && forge build && forge test
+(cd Backend && npm run build && npm test)      # needs Postgres; tests use throwaway DBs, and need anvil and forge on PATH
+(cd Dashboard && npm test)
+(cd Foundry && forge build && forge test)
 docker compose down                            # add -v to wipe the database
 ```
 
