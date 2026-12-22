@@ -233,18 +233,22 @@ async function backfill(c: Ctx, fromBlock: bigint, cursor: bigint) {
         toBlock: cursor,
     })) as EventLog[];
     if (!created.length) return;
-    for (const l of created) await applyFinal(c, l);
-    // The new accounts' events plus USDC Transfers; the rest is already applied and replays as a no-op.
-    const logs = await c.client.getLogs({
-        address: [
-            ...created.map((l) => (l.args as { account: Address }).account),
-            c.usdc as Address,
-        ],
-        events: EVENTS,
-        fromBlock: created[0].blockNumber!,
-        toBlock: cursor,
+    // One transaction: an account saved without its events would never be lonely again, so they would stay missing.
+    await c.db.transaction(async (db) => {
+        const t = { ...c, db };
+        for (const l of created) await applyFinal(t, l);
+        // The new accounts' events plus USDC Transfers; the rest is already applied and replays as a no-op.
+        const logs = await c.client.getLogs({
+            address: [
+                ...created.map((l) => (l.args as { account: Address }).account),
+                c.usdc as Address,
+            ],
+            events: EVENTS,
+            fromBlock: created[0].blockNumber!,
+            toBlock: cursor,
+        });
+        for (const l of logs) await applyFinal(t, l);
     });
-    for (const l of logs) await applyFinal(c, l);
 }
 
 // CREATE2 (D15): funds can reach the address before deploy, with no event we track. Book the balance

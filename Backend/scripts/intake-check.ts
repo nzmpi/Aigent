@@ -3,6 +3,8 @@ import { and, eq, sql } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import {
     intakePayment as intake,
+    MAX_PENDING_APPROVALS,
+    moveWindow,
     type Database,
     type PaymentInput,
 } from "../src/services/intake.js";
@@ -15,6 +17,9 @@ const X = "0x" + "33".repeat(20); // not allowlisted
 const W = 20_000n; // windowIndex
 const intakePayment = (d: Database, i: PaymentInput, w: bigint) =>
     intake(d, i, w * 86_400n);
+
+const tooMany = (r: { state: string; reason: string | null }) =>
+    r.state === "rejected" && r.reason === "too_many_pending_approvals";
 
 const { db, drop } = await freshDb();
 try {
@@ -231,13 +236,13 @@ try {
     const queued = race.filter((r) => r.state === "queued").length;
     ok(queued === 25, `race: exactly 25 of 60 queued (got ${queued})`);
     ok(
-        race.every(
+        race.filter(
             (r) =>
-                r.state === "queued" ||
-                (r.state === "awaiting_approval" &&
-                    r.reason === "over_window_cap"),
-        ),
-        "race: the rest await approval for the window cap",
+                r.state === "awaiting_approval" &&
+                r.reason === "over_window_cap",
+        ).length === MAX_PENDING_APPROVALS &&
+            race.filter(tooMany).length === 35 - MAX_PENDING_APPROVALS,
+        "race: the rest await approval for the window cap, up to 20, then are refused",
     );
     ok((await reserved(a1.id, USDC)) === 250n, "race: reserved == cap");
 
@@ -463,6 +468,76 @@ try {
         smallInFlight.state === "received" &&
             (await pay({ recipient: R3, amount: 90n })).state === "queued",
         "D31 pending: in-cap payment still being decided: doesn't hold",
+    );
+
+    // At most 20 waiting per agent: 30 at once over two accounts, which don't share the account lock.
+    await expireWaiting();
+    const flood = await Promise.all(
+        Array.from({ length: 30 }, (_, j) =>
+            pay({
+                recipient: R3,
+                amount: 400n + BigInt(j),
+                ...(j % 2 ? b1x : {}),
+            }),
+        ),
+    );
+    const held = flood.filter((r) => r.state === "awaiting_approval");
+    ok(
+        held.length === MAX_PENDING_APPROVALS &&
+            flood.filter(tooMany).length === 10,
+        `pending cap: 20 of 30 concurrent requests wait, the rest are refused (${held.length})`,
+    );
+    const inCap = await pay({ token: ETH, amount: 88n });
+    const inCap2 = await pay({ token: ETH, amount: 87n });
+    ok(
+        inCap.state === "queued" && inCap2.state === "queued",
+        "pending cap: in-cap payments still pay",
+    );
+    ok(
+        (await pay({ ...b2, amount: 300n })).state === "awaiting_approval",
+        "pending cap: another agent can still ask",
+    );
+    // A queued payment whose new window is full cannot pass the cap either.
+    const noRoom = (maxPerWindow: string) =>
+        db
+            .update(s.accountPolicies)
+            .set({ maxPerWindow })
+            .where(
+                and(
+                    eq(s.accountPolicies.accountId, b1.accountId),
+                    eq(s.accountPolicies.token, ETH),
+                ),
+            );
+    await noRoom("1");
+    await db.transaction((tx) =>
+        moveWindow(tx, inCap, W + 1n, (W + 1n) * 86_400n),
+    );
+    const [moved] = await db
+        .select()
+        .from(s.paymentRequests)
+        .where(eq(s.paymentRequests.id, inCap.id));
+    ok(
+        tooMany(moved) && moved.windowIndex === null,
+        "pending cap: a payment moved to a full window is refused, no reservation",
+    );
+    // One expires: one place is free. It is taken in a transaction still open while the other account asks.
+    await setRow(held[0].id, { state: "expired" });
+    let took: string | undefined;
+    let late: ReturnType<typeof pay> | undefined;
+    await db.transaction(async (tx) => {
+        took = await moveWindow(tx, inCap2, W + 1n, (W + 1n) * 86_400n);
+        late = pay({ recipient: R3, amount: 450n, ...b1x });
+        await new Promise((r) => setTimeout(r, 500));
+    });
+    ok(
+        took === "awaiting_approval" && tooMany((await late)!),
+        "pending cap: a freed place is taken once, also by two accounts at the same time",
+    );
+    await noRoom("100000");
+    await expireWaiting();
+    ok(
+        (await pay({ recipient: R3, amount: 89n })).state === "queued",
+        "pending cap: a refusal is not an owner reject (no 24 h hold)",
     );
 } finally {
     await drop();

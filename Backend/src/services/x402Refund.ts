@@ -24,7 +24,7 @@ import {
 import { authTypedData } from "../x402.js";
 import type { Database } from "./intake.js";
 import { loadAccount } from "./keystore.js";
-import { sweepX402 } from "./x402Final.js";
+import { authUsed, sweepX402 } from "./x402Final.js";
 
 export const X402_REFUND = "x402_refund";
 
@@ -66,13 +66,14 @@ export async function refundHotWallet(
         .from(accounts)
         .where(eq(accounts.agentId, agentId))) {
         const r = await db.transaction(async (tx) => {
-            // Same lock order as pay_http and the sweep: payment rows, then their authorizations.
+            // Same lock order as pay_http and the sweep: payment rows, then their authorizations. All of the agent's
+            // accounts: they share this wallet.
             const ps = await tx
                 .select()
                 .from(paymentRequests)
                 .where(
                     and(
-                        eq(paymentRequests.accountId, a.id),
+                        eq(paymentRequests.agentId, agentId),
                         eq(paymentRequests.token, usdc),
                         eq(paymentRequests.recipient, hot),
                         eq(paymentRequests.state, "confirmed"),
@@ -82,19 +83,27 @@ export async function refundHotWallet(
                 )
                 .orderBy(asc(paymentRequests.id))
                 .for("update");
+            // Nonces and balance are read at one block: an open item whose nonce is used there has already left the
+            // balance, one still unused has not.
+            const block = await client.getBlockNumber({ cacheTime: 0 });
+            const left = (nonce: string) =>
+                authUsed(client, usdc, hot, nonce, block);
             let amount = 0n;
             let kept = 0n;
+            // What the wallet holds for the agent's other accounts: it must stay there.
+            let others = 0n;
             const take: string[] = [];
             for (const p of ps) {
-                const st = (
-                    await tx
-                        .select({ s: x402Auths.status })
-                        .from(x402Auths)
-                        .where(eq(x402Auths.paymentId, p.id))
-                ).map((x) => x.s);
-                if (st.includes("settled")) continue; // paid to the server
-                // Open: may be settled until it is final. Never refunded meanwhile.
-                if (st.includes("open")) kept += BigInt(p.amount);
+                const auths = await tx
+                    .select({ s: x402Auths.status, nonce: x402Auths.nonce })
+                    .from(x402Auths)
+                    .where(eq(x402Auths.paymentId, p.id));
+                if (auths.some((x) => x.s === "settled")) continue; // paid to the server
+                // Open (at most one): may be settled until it is final. Never refunded meanwhile.
+                const open = auths.find((x) => x.s === "open");
+                if (open && (await left(open.nonce))) continue;
+                if (p.accountId !== a.id) others += BigInt(p.amount);
+                else if (open) kept += BigInt(p.amount);
                 else {
                     amount += BigInt(p.amount);
                     take.push(p.id);
@@ -102,9 +111,11 @@ export async function refundHotWallet(
             }
             if (amount === 0n) return { account: a.address, amount, kept };
             // Refunds still open keep their amount too; the chain must hold all of it.
-            const [{ pending }] = await tx
+            let pending = 0n;
+            for (const r of await tx
                 .select({
-                    pending: sql<string>`coalesce(sum(${x402Refunds.amount}), 0)`,
+                    nonce: x402Refunds.nonce,
+                    amount: x402Refunds.amount,
                 })
                 .from(x402Refunds)
                 .where(
@@ -112,14 +123,16 @@ export async function refundHotWallet(
                         eq(x402Refunds.hotWallet, hot),
                         eq(x402Refunds.status, "open"),
                     ),
-                );
+                ))
+                if (!(await left(r.nonce))) pending += BigInt(r.amount);
             const bal = await client.readContract({
                 address: usdc as Address,
                 abi: erc20Abi,
                 functionName: "balanceOf",
                 args: [hot as Address],
+                blockNumber: block,
             });
-            if (bal < amount + kept + BigInt(pending))
+            if (bal < amount + kept + others + pending)
                 throw new Error(
                     `refund: hot wallet ${hot} holds ${bal}, less than the leftovers it should hold; check reconcile`,
                 );

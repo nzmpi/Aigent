@@ -42,6 +42,7 @@ if (config.DATABASE_URL) {
         db,
         chainTime: async () => (await getClient().getBlock()).timestamp,
         maxPerMinute: config.MCP_RATE_LIMIT_PER_MINUTE,
+        maxPerMinutePerIp: config.MCP_IP_RATE_LIMIT_PER_MINUTE,
         usdc: config.USDC_ADDRESS,
         ai,
         x402:

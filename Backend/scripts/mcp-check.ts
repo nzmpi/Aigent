@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
 import { createAgentKey } from "../src/services/agentKeys.js";
@@ -22,10 +22,11 @@ const X = "0x" + "33".repeat(20); // not allowlisted
 const W = 20_000n;
 
 const { db, url: dbUrl, drop } = await freshDb();
-const mcp = (maxPerMinute: number) => ({
+const mcp = (maxPerMinutePerIp: number) => ({
     db,
     chainTime: async () => W * 86_400n,
-    maxPerMinute,
+    maxPerMinute: 10_000,
+    maxPerMinutePerIp,
     usdc: undefined as string | undefined,
 });
 const start = async (
@@ -404,6 +405,46 @@ try {
         );
     }
 
+    // Too many waiting for the owner: refused, and the agent is told why.
+    const fill = await db
+        .insert(s.paymentRequests)
+        .values(
+            Array.from({ length: 20 }, (_, i) => ({
+                agentId: A.agent.id,
+                accountId: A.accts[0].id,
+                idempotencyKey: "fill" + i,
+                requestHash: "h",
+                requestId: "fill" + i,
+                token: USDC,
+                recipient: X,
+                amount: "101",
+                purpose: "p",
+                state: "awaiting_approval" as const,
+                approvalDeadline: 1n,
+                approvalExpiresAt: new Date(Date.now() + 900_000),
+            })),
+        )
+        .returning({ id: s.paymentRequests.id });
+    const many = (
+        await call(
+            a,
+            "request_payment",
+            pay({ idempotency_key: "too-many", amount: "102" }),
+        )
+    ).data;
+    ok(
+        many.state === "rejected" &&
+            many.reason === "too_many_pending_approvals" &&
+            many.meaning.includes("20 of your payments already wait"),
+        "too many waiting: rejected, agent told why",
+    );
+    await db.delete(s.paymentRequests).where(
+        inArray(
+            s.paymentRequests.id,
+            fill.map((f) => f.id),
+        ),
+    );
+
     // Bad input is rejected at the boundary; nothing is created.
     const before = (await db.select().from(s.paymentRequests)).length;
     for (const [label, o] of [
@@ -447,6 +488,33 @@ try {
         (await call(c, "get_balance", { account: C.accts[1].address })).data
             .account === C.accts[1].address,
         "several accounts: pick one",
+    );
+    // Accounts without a policy are skipped (anyone can deploy one): the one left is used.
+    const bare = async (agentId: string, nonce: number) => {
+        const address = "0x" + String(nonce).padStart(40, "0");
+        await db.insert(s.accounts).values({
+            agentId,
+            owner: "0x" + "99".repeat(20),
+            nonce: String(nonce),
+            address,
+        });
+        return address;
+    };
+    const empty = await bare(B.agent.id, 9001);
+    ok(
+        (await call(b, "get_balance", {})).data.account ===
+            B.accts[0].address &&
+            (await call(b, "get_balance", { account: empty })).data.account ===
+                empty,
+        "one account with a policy, one without: the first is the default, the other needs its address",
+    );
+    const E = await mkAgent("e", 0);
+    await bare(E.agent.id, 9002);
+    await bare(E.agent.id, 9003);
+    const none = await call(await connect(E.key), "get_balance", {});
+    ok(
+        none.err && none.text.includes("several accounts"),
+        "several accounts, none with a policy: still an error",
     );
     const foreign = await call(a, "get_balance", {
         account: B.accts[0].address,
@@ -703,7 +771,7 @@ try {
         await brokenPool.end().catch(() => {});
     }
 
-    // Rate limit: before the key lookup (bad keys count), and applies to valid keys too.
+    // Rate limit per IP: before the key lookup (bad keys count), and applies to valid keys too.
     const lim = await start(5);
     try {
         const hit = (auth: string) =>
@@ -732,6 +800,41 @@ try {
         );
     } finally {
         await lim.app.close();
+    }
+
+    // Rate limit per agent: one agent over it does not stop another on the same IP.
+    const per = await start(10_000, { maxPerMinute: 5 });
+    try {
+        const hit = async (key: string) =>
+            fetch(per.url, {
+                method: "POST",
+                headers: {
+                    "content-type": "application/json",
+                    accept: "application/json, text/event-stream",
+                    authorization: `Bearer ${key}`,
+                },
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: 1,
+                    method: "tools/list",
+                }),
+            });
+        const st: number[] = [];
+        for (let i = 0; i < 5; i++) st.push((await hit(A.key)).status);
+        const over = await hit(A.key);
+        ok(
+            st.every((x) => x === 200) &&
+                over.status === 429 &&
+                Number(over.headers.get("retry-after")) > 0,
+            "agent A over its limit: 429 with retry-after",
+        );
+        ok((await hit(B.key)).status === 200, "agent B still works");
+        ok(
+            (await hit("nope")).status === 401,
+            "a bad key is not counted against an agent",
+        );
+    } finally {
+        await per.app.close();
     }
     console.log("mcp-check passed");
 } finally {

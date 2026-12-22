@@ -28,7 +28,7 @@ import {
     startWatcher,
     watchOnce,
 } from "../src/services/watcher.js";
-import { freshDb, ok } from "./lib/harness.js";
+import { freshDb, ok, rejects } from "./lib/harness.js";
 
 const ETH = "0x0000000000000000000000000000000000000000";
 const CONF = 3;
@@ -616,6 +616,31 @@ try {
         .insert(s.agents)
         .values({ agentId: agentId2, name: "a2", owner: owner.toLowerCase() })
         .returning();
+    // The node fails once, after the account's own events were read: nothing is saved, the next pass does it all.
+    let calls = 0;
+    const failing = new Proxy(pub, {
+        get: (t, k) =>
+            k === "getLogs"
+                ? (a: never) => {
+                      // 1: AccountCreated, 2: transfers in the deploy block, 3: the account's history.
+                      if (++calls === 3) throw new Error("node down");
+                      return t.getLogs(a);
+                  }
+                : Reflect.get(t, k),
+    });
+    const ledger0 = await ledgerRows();
+    await rejects(watchOnce(db, failing, opts), "late agent: node call fails");
+    ok(
+        calls === 3 &&
+            !(
+                await db
+                    .select()
+                    .from(s.accounts)
+                    .where(eq(s.accounts.agentId, agent2.id))
+            ).length &&
+            (await ledgerRows()) === ledger0,
+        "late agent: a failed replay saves neither the account nor its funding",
+    );
     await tick();
     const [acc2] = await db
         .select()

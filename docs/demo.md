@@ -13,7 +13,7 @@ forge script script/DemoAgents.s.sol --rpc-url $RPC_URL --broadcast   # N demo a
 
 Output (gitignored, read by the backend later): `Foundry/deployments/anvil.json` (`chainId`, `usdc`, `factory`) and `Foundry/deployments/demo-agents.json` (`owner`, `nonce`, `accounts[]`, `agentIds[]`, `sessionKeys[]`). Each agent gets USDC and ETH, policies for USDC and ETH, two allowlisted recipients (mnemonic indices 2, 3) and a session key (index 10+i). Tunables (`N_AGENTS`, caps, funding, `AGENT_NONCE`) are listed in `Foundry/script/DemoAgents.s.sol`; bump `AGENT_NONCE` to deploy a fresh set on the same chain. A fresh anvil needs `Deploy` again.
 
-The factory's `deploy` is open to anyone, so a stranger can add empty accounts tied to an agent. No money is at risk, but `request_payment` without `account` then fails with "several accounts".
+The factory's `deploy` is open to anyone, so a stranger can add empty accounts tied to an agent. No money is at risk: a call without `account` skips accounts with no policy, which only the owner can set. It fails with "several accounts" only while none, or more than one, has a policy.
 
 
 ## Demo agent
