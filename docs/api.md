@@ -3,7 +3,7 @@
 ## MCP server
 
 The backend serves MCP (Streamable HTTP, stateless) at `POST http://127.0.0.1:3000/mcp`, with `Authorization: Bearer <agent key>`. Create an agent and its key (printed once; a new key replaces the old one): `cd Backend && npm run agent-key -- <agentId 0x+64hex> <name> <owner address>`.
-Revoke a key: `npm run agent-key -- --revoke <agentId>`. Limit: `MCP_RATE_LIMIT_PER_MINUTE` per IP.
+Revoke a key: `npm run agent-key -- --revoke <agentId>`. Limits: `MCP_RATE_LIMIT_PER_MINUTE` (120) per agent and `MCP_IP_RATE_LIMIT_PER_MINUTE` (6000) per IP.
 
 ## Approvals API
 
