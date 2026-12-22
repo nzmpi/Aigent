@@ -82,6 +82,7 @@ const app = buildApp({
     db,
     chainTime: async () => 20_000n * 86_400n,
     maxPerMinute: 10_000,
+    maxPerMinutePerIp: 10_000,
 });
 await app.listen({ port: 0, host: "127.0.0.1" });
 const url = new URL(

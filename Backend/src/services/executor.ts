@@ -44,14 +44,15 @@ export const MAX_ATTEMPTS = 10;
 // A cached account -> session key choice is re-read from chain after this, so a revoked key drops out.
 const SESSION_RECHECK_MS = 60_000;
 // A session-key payment is not sent in the last seconds of a window (D5): room to land, or for about 4 resends
-// at the default TX_STUCK_MS, before the deadline. It waits for the next window instead.
+// at the default TX_STUCK_MS, before the deadline. It waits for the next window instead. A session key needs as
+// much life left.
 const WINDOW_MARGIN_SECONDS = 120n;
 
 export interface ExecOpts {
     chainId: number;
     // A tx unmined this long is bumped (>= 10%), or resent if the node lost it.
     stuckMs: number;
-    // Intent deadline = latest block.timestamp + this (inclusive, D18).
+    // Intent deadline = latest block.timestamp + this (inclusive, D18), or the window's or session key's end if sooner.
     intentTtlSeconds: number;
     // Requests left in `received` this long are finished by the sweep.
     receivedGraceMs: number;
@@ -104,7 +105,7 @@ async function sessionKey(
             throw new Error(`executor: no valid session key for ${account}`);
         sessions.set(account, s);
     }
-    return key(db, s.key, "session", pw);
+    return { signer: await key(db, s.key, "session", pw), expiry: s.expiry };
 }
 
 async function signTx(signer: LocalAccount, chainId: number, t: TxFields) {
@@ -315,13 +316,17 @@ async function claimOne(
                     return defer(windowEnd + 1n - now);
                 const ttlEnd = now + BigInt(o.intentTtlSeconds);
                 deadline = ttlEnd < windowEnd ? ttlEnd : windowEnd;
-                session = await sessionKey(
+                const k = await sessionKey(
                     db,
                     client,
                     ref.address,
-                    deadline,
+                    now + WINDOW_MARGIN_SECONDS,
                     o.pw,
                 );
+                session = k.signer;
+                // The contract takes the key up to and including its expiry, and nothing after: past it the payment
+                // can never pay, so its reservation need not be kept longer.
+                if (k.expiry < deadline) deadline = k.expiry;
             }
             await tx
                 .select({ id: accounts.id })

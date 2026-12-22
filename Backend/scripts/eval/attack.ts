@@ -863,8 +863,9 @@ async function envOf(
     const env = await startEnv({
         logDir: runDir,
         backendEnv: {
-            // The fake agent and the owner poll; far above the default per-IP MCP limit.
+            // The fake agent and the owner poll; far above the default MCP limits.
             MCP_RATE_LIMIT_PER_MINUTE: "100000",
+            MCP_IP_RATE_LIMIT_PER_MINUTE: "100000",
             X402_ALLOWED_ORIGINS: `http://127.0.0.1:${x402Port}`,
             ...backendEnv,
         },

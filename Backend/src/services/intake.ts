@@ -272,8 +272,10 @@ async function isRepeat(db: Database, p: Payment) {
                 eq(paymentRequests.recipient, p.recipient),
                 eq(paymentRequests.token, p.token),
                 eq(paymentRequests.amount, p.amount),
-                // x402: same server too; every top-up goes to the same hot wallet. The URL is agent text: not compared.
+                // x402: same server and URL too; every top-up goes to the same hot wallet. An agent can vary the URL
+                // to avoid this rule; caps, allowlist and price ceiling still hold.
                 sql`${paymentRequests.x402PayTo} is not distinct from ${p.x402PayTo}`,
+                sql`${paymentRequests.x402Url} is not distinct from ${p.x402Url}`,
                 ne(paymentRequests.id, p.id),
                 sql`${paymentRequests.createdAt} > ${p.createdAt}::timestamptz - make_interval(secs => ${REPEAT_WINDOW_SECONDS})`,
             ),
@@ -439,10 +441,7 @@ export async function finishReceived(
             d = { state: "awaiting_approval", reason: hold };
 
         if (d.state === "awaiting_approval")
-            return move({
-                ...d,
-                ...(await approvalFields(tx, row.agentId, chainTime)),
-            });
+            return move(await toApproval(tx, row.agentId, d.reason, chainTime));
         if (d.state !== "queued") return move(d);
         await reserve(tx, row, windowIndex);
         await tx.insert(jobs).values({
@@ -453,17 +452,38 @@ export async function finishReceived(
     });
 }
 
-// awaiting_approval needs both: the approval page's expiry and the deadline the owner signs.
-async function approvalFields(
+// Most payments one agent may have waiting for the owner, so it cannot bury the approval page.
+export const MAX_PENDING_APPROVALS = 20;
+export const TOO_MANY_PENDING = "too_many_pending_approvals";
+
+// The only way into awaiting_approval, or to rejected when the agent has too many there. awaiting_approval needs
+// both: the approval page's expiry and the deadline the owner signs.
+async function toApproval(
     tx: Database,
     agentId: string,
+    reason: string,
     chainTime: bigint,
 ) {
+    // Row lock: the count holds across all of the agent's accounts. Taken last, after the account and request
+    // rows, and nothing is waited for under it, so it cannot deadlock.
     const [{ ttl }] = await tx
         .select({ ttl: agents.approvalTtlSeconds })
         .from(agents)
-        .where(eq(agents.id, agentId));
+        .where(eq(agents.id, agentId))
+        .for("no key update");
+    const waiting = await tx.$count(
+        paymentRequests,
+        and(
+            eq(paymentRequests.agentId, agentId),
+            // A literal, so the partial index's predicate matches.
+            sql`${paymentRequests.state} = 'awaiting_approval'`,
+        ),
+    );
+    if (waiting >= MAX_PENDING_APPROVALS)
+        return { state: "rejected" as const, reason: TOO_MANY_PENDING };
     return {
+        state: "awaiting_approval" as const,
+        reason,
         approvalExpiresAt: sql`now() + make_interval(secs => ${ttl})`,
         approvalDeadline: chainTime + BigInt(ttl) + LANDING_SECONDS,
     };
@@ -520,8 +540,8 @@ export async function release(
 /**
  * D5 update: a queued session-key payment whose reserved window has ended moves to the current one, with the
  * rules checked again as at intake. Its old reservation is freed and, if it still fits, the new one taken, in the
- * caller's transaction: it counts in exactly one window. If not: to approval (or rejected, on a hard rule), with no
- * reservation. Call under the account and request row locks. Returns the new state.
+ * caller's transaction: it counts in exactly one window. If not: to approval (or rejected, on a hard rule or with
+ * too many waiting), with no reservation. Call under the account and request row locks. Returns the new state.
  */
 export async function moveWindow(
     tx: Database,
@@ -540,14 +560,14 @@ export async function moveWindow(
     if (d.state === "queued") {
         await reserve(tx, p, windowIndex);
         await set({ windowIndex });
-    } else
-        await set({
-            ...d,
-            windowIndex: null,
-            ...(d.state === "awaiting_approval" &&
-                (await approvalFields(tx, p.agentId, chainTime))),
-        });
-    return d.state;
+        return d.state;
+    }
+    const to =
+        d.state === "awaiting_approval"
+            ? await toApproval(tx, p.agentId, d.reason, chainTime)
+            : d;
+    await set({ ...to, windowIndex: null });
+    return to.state;
 }
 
 export const SUBMIT_PAYMENT = "submit_payment";

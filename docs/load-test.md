@@ -4,7 +4,7 @@
 
 - 1,000 agents on anvil (0.25 s blocks, 3 confirmations). Each agent has its own account, API key and MCP session, and calls `request_payment` over the real MCP path.
 - **No LLM.** The backend runs without the AI check (no `CHECK_LLM_MODEL` or `GUARD_LLM_MODEL`), so these numbers leave out the AI check's latency and quota.
-- **Rate limit.** `MCP_RATE_LIMIT_PER_MINUTE` is raised from its default of 120 to 1,000,000 for the run, because all agents share one IP (127.0.0.1). The peak load was about 4,000 `/mcp` requests in 60 s (session setup plus tool calls), so the test needs at least about 33 times the default.
+- **Rate limits.** `MCP_RATE_LIMIT_PER_MINUTE` (per agent, default 120) and `MCP_IP_RATE_LIMIT_PER_MINUTE` (per IP, default 6,000) are raised to 1,000,000 for the run. All agents share one IP (127.0.0.1), and the peak load was about 4,000 `/mcp` requests in 60 s (session setup plus tool calls); the per-IP default is set above that. The results below are from before the limit was split in two: then the one limit was per IP.
 - Each config runs on a fresh stack: its own database, anvil and backend processes.
 
 ## Load shape

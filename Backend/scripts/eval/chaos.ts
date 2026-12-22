@@ -121,6 +121,7 @@ export function chaosScenario(
                 rpcProxy: true,
                 backendEnv: {
                     MCP_RATE_LIMIT_PER_MINUTE: String(LOAD_RATE_LIMIT),
+                    MCP_IP_RATE_LIMIT_PER_MINUTE: String(LOAD_RATE_LIMIT),
                     // Shorter than the 30 s defaults, to keep the run short: resend a tx a reorg dropped after
                     // 3 s, and finish a request left `received` by an RPC cut after 5 s.
                     TX_STUCK_MS: "3000",

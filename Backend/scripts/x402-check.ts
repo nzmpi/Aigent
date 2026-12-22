@@ -760,17 +760,20 @@ try {
         "AI check: holds the payment; it saw payTo and the URL as untrusted",
     );
 
-    // Repeat rule (D29): the same server and price under a new key goes to approval, also for another URL (the
-    // URL is the agent's text: a changed query must not make it a new payment).
+    // Repeat rule (D29): the same URL and price under a new key goes to approval. Another URL of that server is
+    // another purchase: it pays.
     const repSrv = await start("honest", { price: PRICE + 6n });
     const r12 = await pay(repSrv.origin + "/rep");
     const r13 = await pay(repSrv.origin + "/rep?n=2");
+    const r14 = await pay(repSrv.origin + "/rep");
     ok(
-        r12.paid &&
-            r13.payment?.state === "awaiting_approval" &&
-            r13.payment.reason === "repeat_payment" &&
-            repSrv.settled.length === 1,
-        "repeat rule: same server and price within 10 min, other query, goes to approval",
+        r12.paid && r13.paid && repSrv.settled.length === 2,
+        "repeat rule: same server and price within 10 min, other query: paid",
+    );
+    ok(
+        r14.payment?.state === "awaiting_approval" &&
+            r14.payment.reason === "repeat_payment",
+        "repeat rule: same URL and price within 10 min goes to approval",
     );
 
     // Guard (D29) scans the URL too: an injection moved from purpose into the query string is caught.
@@ -988,6 +991,70 @@ try {
     ok(
         drift2.length === 0,
         `reconcile clean after the refund (${drift2.length})`,
+    );
+    // The solvency check before a refund. Two finished items that the database still has open: the refund above
+    // (valid for 1 h) and a settle seen only at the head. Both have left the wallet, so neither is missing from it.
+    const lo = await start("settle-later", { price: PRICE + 11n, settler: 9 });
+    const r40 = await pay(lo.origin + "/open");
+    await lo.settleHeld();
+    // Topped up, never paid: the next leftover. No settle, so its auth is ended by hand.
+    const left = await start("settle-later", { price: PRICE + 12n });
+    const r41 = await pay(left.origin + "/left");
+    await db
+        .update(s.x402Auths)
+        .set({ status: "void" })
+        .where(eq(s.x402Auths.paymentId, r41.payment!.id));
+    await pause();
+    const openRefunds = await db
+        .select()
+        .from(s.x402Refunds)
+        .where(eq(s.x402Refunds.status, "open"));
+    ok(
+        openRefunds.length === 1 &&
+            (await authOf(r40.payment!.id)).status === "open" &&
+            (await bal(hot)) === PRICE + 3n + PRICE + 12n,
+        "solvency setup: a sent refund and a settled authorization are still open in the database",
+    );
+    const refund = () =>
+        refundHotWallet(db, pub, { usdc: U, chainId, pw: PW }, agent.id);
+    // A real shortage of 1 unit: refused, nothing written.
+    const asHot = createWalletClient({
+        chain: foundry,
+        transport,
+        account: hot as Address,
+    });
+    await test.impersonateAccount({ address: hot as Address });
+    await test.setBalance({ address: hot as Address, value: parseEther("1") });
+    await pub.waitForTransactionReceipt({
+        hash: await asHot.writeContract({
+            address: usdc,
+            abi: erc20Abi,
+            functionName: "transfer",
+            args: [owner.address, 1n],
+        }),
+    });
+    const short = await err(refund());
+    ok(
+        /less than the leftovers/.test(short?.message ?? "") &&
+            (await db.select().from(s.x402Refunds)).length === 1,
+        "refund: a wallet 1 unit short of what it owes is refused",
+    );
+    await send(usdc, usdcAbi, "transfer", [hot, 1n]);
+    const [again] = await refund();
+    ok(
+        again.amount === PRICE + 12n && again.kept === PRICE + 3n,
+        "refund: finished items not yet closed don't block it; the open authorization's amount is kept",
+    );
+    resume();
+    await until(async () => (await bal(hot)) === PRICE + 3n);
+    await test.increaseTime({ seconds: 70 });
+    ok(
+        (await until(
+            async () => (await authOf(r40.payment!.id)).status === "settled",
+        )) &&
+            (await bal(hot)) === PRICE + 3n &&
+            (await reconcile()).length === 0,
+        "refund: sent; what an open authorization can take stays; reconcile clean",
     );
     // Drift in the hot wallet is reported.
     await send(usdc, usdcAbi, "mint", [hot, 1n]);

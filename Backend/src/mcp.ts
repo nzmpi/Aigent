@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { FastifyBaseLogger, FastifyInstance } from "fastify";
 import rateLimit from "@fastify/rate-limit";
 import {
@@ -19,7 +19,12 @@ import { AppError, errLog } from "./errors.js";
 import { agentForKey } from "./services/agentKeys.js";
 import type { AiDeps } from "./services/aiCheck.js";
 import { OWNER_REJECTED } from "./services/approvals.js";
-import { intakePayment, type Database } from "./services/intake.js";
+import {
+    intakePayment,
+    MAX_PENDING_APPROVALS,
+    TOO_MANY_PENDING,
+    type Database,
+} from "./services/intake.js";
 import { payHttp, type X402Deps } from "./services/payHttp.js";
 import { accountBalance } from "./services/ledger.js";
 import { tokenInfo } from "./tokens.js";
@@ -29,7 +34,8 @@ export interface McpDeps {
     // Latest block.timestamp (D5).
     // Called only when a new request must be decided: replaying a payment needs no node.
     chainTime: () => Promise<bigint>;
-    maxPerMinute: number;
+    maxPerMinute: number; // per agent
+    maxPerMinutePerIp: number; // all agents on one machine share it
     // From our own config (D24), never from a token contract: a fake token could call itself USDC.
     usdc?: string;
     // AI check (M6). Unset: none.
@@ -42,7 +48,7 @@ const ADDRESS = z
     .string()
     .regex(/^0x[0-9a-fA-F]{40}$/, "must be a 0x address (40 hex chars)");
 const ACCOUNT = ADDRESS.optional().describe(
-    "Your account address. Optional when you have exactly one account.",
+    "Your account address. Optional when you have exactly one account with a policy.",
 );
 
 // Postgres text cannot hold NUL.
@@ -109,11 +115,22 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
             throw new ToolError(
                 "You have no account yet. Ask the owner to deploy one.",
             );
-        if (mine.length > 1)
-            throw new ToolError(
-                `You have several accounts. Pass "account" with one of: ${list}.`,
+        if (mine.length === 1) return mine[0];
+        // Anyone can deploy an empty account for this agent (D19), but only the owner can give one a policy.
+        const withPolicy = await db
+            .selectDistinct({ id: accountPolicies.accountId })
+            .from(accountPolicies)
+            .where(
+                inArray(
+                    accountPolicies.accountId,
+                    mine.map((a) => a.id),
+                ),
             );
-        return mine[0];
+        if (withPolicy.length === 1)
+            return mine.find((a) => a.id === withPolicy[0].id)!;
+        throw new ToolError(
+            `You have several accounts. Pass "account" with one of: ${list}.`,
+        );
     }
 
     server.registerTool(
@@ -345,6 +362,8 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
 function meaning(p: typeof paymentRequests.$inferSelect) {
     if (p.state === "rejected" && p.reason === OWNER_REJECTED)
         return "The owner refused it. Nothing was paid. Do not request it again.";
+    if (p.state === "rejected" && p.reason === TOO_MANY_PENDING)
+        return `Refused: it needs the owner's approval, and ${MAX_PENDING_APPROVALS} of your payments already wait for that. Nothing was paid. Request nothing else that needs approval until some of them are decided or expire (check with get_payment).`;
     if (p.state === "awaiting_approval" && p.reason === "repeat_payment")
         return "You asked for the same payment (token, recipient, amount) in the last 10 minutes under another idempotency key, so the owner must approve it. Nothing is paid yet. Do not request it again; check later with get_payment.";
     if (p.state === "awaiting_approval" && p.reason === "recent_owner_reject")
@@ -416,7 +435,7 @@ export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
         // 1. Rate limit per IP, before any key lookup.
         await s.register(rateLimit, {
             global: false,
-            max: deps.maxPerMinute,
+            max: deps.maxPerMinutePerIp,
             timeWindow: "1 minute",
         });
         s.addHook("onRequest", s.rateLimit());
@@ -436,6 +455,28 @@ export async function registerMcp(app: FastifyInstance, deps: McpDeps) {
                 clientId: id,
                 scopes: [],
             };
+        });
+        // 3. Rate limit per agent. Not s.rateLimit(): that one runs once per request, and 1. used it.
+        const agentLimit = s.createRateLimit({
+            max: deps.maxPerMinute,
+            keyGenerator: (req) =>
+                (req.raw as { auth?: { clientId: string } }).auth!.clientId,
+        });
+        s.addHook("onRequest", async (req, reply) => {
+            const r = await agentLimit(req);
+            if (r.isAllowed || !r.isExceeded) return;
+            reply.headers({
+                "x-ratelimit-limit": r.max,
+                "x-ratelimit-remaining": 0,
+                "x-ratelimit-reset": r.ttlInSeconds,
+                "retry-after": r.ttlInSeconds,
+            });
+            throw Object.assign(
+                new Error(
+                    `Rate limit exceeded, retry in ${r.ttlInSeconds} seconds`,
+                ),
+                { statusCode: 429 },
+            );
         });
         s.all("/mcp", (req, reply) => {
             // A batch would carry many calls for one rate-limit hit.

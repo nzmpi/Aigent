@@ -29,8 +29,14 @@ const schema = z.object({
     INTENT_TTL_SECONDS: z.coerce.number().int().positive().default(3600),
     // Requests stuck in `received` this long are finished by the sweep.
     RECEIVED_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
-    // MCP server (M4): requests per minute per IP, checked before the API key.
+    // MCP server (M4): requests per minute per agent, checked after the API key.
     MCP_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().positive().default(120),
+    // Per IP, before the API key. All local agents share one IP: above the load test's peak of about 4,000.
+    MCP_IP_RATE_LIMIT_PER_MINUTE: z.coerce
+        .number()
+        .int()
+        .positive()
+        .default(6000),
     LLM_BASE_URL: z.url().default("http://127.0.0.1:11434/v1"),
     LLM_API_KEY: z.string().optional(),
     // AI check (M6) on the same host and key as LLM_*. Unset: no check. Prompt-guard model: scans the agent's text first.
