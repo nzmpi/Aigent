@@ -29,8 +29,8 @@ export interface Shape {
 export type Phase = "ramp" | "steady" | "burst";
 type Agents = Awaited<ReturnType<typeof prepare>>["agents"];
 
-// The MCP server limits requests per IP (default 120/min), and every load agent runs on 127.0.0.1. Raised so
-// the limiter never answers 429 in this test; the report gives the real peak next to it.
+// The MCP server limits requests per agent (default 120/min) and per IP (default 6000/min; every load agent runs on
+// 127.0.0.1). Both are raised so no limiter answers 429 in this test; the report gives the real peak next to it.
 export const LOAD_RATE_LIMIT = 1_000_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -415,6 +415,7 @@ export function loadScenario(shape: Shape, c: LoadConfig): Scenario<LoadEnv> {
                 logDir,
                 backendEnv: {
                     MCP_RATE_LIMIT_PER_MINUTE: String(LOAD_RATE_LIMIT),
+                    MCP_IP_RATE_LIMIT_PER_MINUTE: String(LOAD_RATE_LIMIT),
                     ...c.env?.backendEnv,
                 },
             });

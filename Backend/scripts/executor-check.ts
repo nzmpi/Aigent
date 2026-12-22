@@ -810,6 +810,59 @@ try {
     await confirm();
     ok((await row(p10.id)).state === "confirmed", "session key: confirmed");
 
+    // 10a. A key in its last hour still pays (the contract takes it), with the deadline cut to its expiry. One with
+    // less than the margin left does not.
+    const agentId3 = keccak256(toHex("agent-z"));
+    const [agent3] = await db
+        .insert(s.agents)
+        .values({ agentId: agentId3, name: "az", owner: owner.toLowerCase() })
+        .returning();
+    await send(factory, factoryAbi, "deploy", [owner, agentId3, 1n]);
+    const acct3 = (await pub.readContract({
+        address: factory,
+        abi: factoryAbi,
+        functionName: "predict",
+        args: [owner, agentId3, 1n],
+    })) as Address;
+    await setCap(100n, acct3);
+    await send(acct3, acctAbi, "setRecipients", [
+        [{ token: usdc, recipient, allowed: true }],
+    ]);
+    await send(usdc, art("MockUSDC").abi, "mint", [acct3, 1_000n]);
+    const expiry = (await chainTime()) + 1800n;
+    await send(acct3, acctAbi, "addSessionKey", [shortKey, expiry]);
+    await confirm();
+    const [acc3] = await db
+        .select()
+        .from(s.accounts)
+        .where(eq(s.accounts.address, acct3.toLowerCase()));
+    const p10a = await intake(9n, acc3.id, agent3.id);
+    await submitQueued(db, pub, o, log);
+    const [i10a] = decodeFunctionData({
+        abi: acctAbi,
+        data: (await txOf(p10a.id)).data as Hex,
+    }).args as [{ deadline: bigint }];
+    await confirm();
+    const r10a = await row(p10a.id);
+    ok(
+        r10a.state === "confirmed" &&
+            i10a.deadline === expiry &&
+            r10a.signedDeadline === expiry,
+        "session key with 30 min left: paid, signed and stored deadline = its expiry",
+    );
+    await at(expiry - 119n);
+    const p10b = await intake(10n, acc3.id, agent3.id);
+    await submitQueued(db, pub, o, log);
+    ok(
+        (await row(p10b.id)).state === "queued" &&
+            (await jobOf(p10b.id)).lastError?.includes("no valid session key"),
+        "session key with less than the margin left: not used",
+    );
+    await db
+        .update(s.jobs)
+        .set({ status: "done" })
+        .where(eq(s.jobs.id, (await jobOf(p10b.id)).id));
+
     // 10b. The migration reads the signed deadline of existing payments from their calldata, pay() and bumped ones.
     const deadlines = async () =>
         JSON.stringify(

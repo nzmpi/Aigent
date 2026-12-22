@@ -46,7 +46,7 @@ These are the limits the docs state, not all of them. Read each doc's "Not check
 - **Small samples.** The attack suite ran 39 scenarios once each, 53 more only on a fake agent. Model output varies between runs. Groq's free limits are small and may change; prompts leave the machine on a hosted model.
 - **The approval page cannot check** the agent's name, who a recipient is, that the backend hides no payment or warning, or a wallet whose own node lies. Balance, simulation and duplicate warning come from the backend. See [dashboard.md](docs/dashboard.md).
 - **Scale and environment.** One machine, anvil only. The load and chaos tests did not exercise approvals, kill the MCP server, or cut Postgres. The single executor is the throughput limit, and the MCP server (about 220 requests/s) is next.
-- **Open factory.** The factory's `deploy` is open to anyone, so a stranger can add empty accounts tied to an agent. No money is at risk, but `request_payment` without `account` then fails with "several accounts".
+- **Open factory.** The factory's `deploy` is open to anyone, so a stranger can add empty accounts tied to an agent. No money is at risk: a call without `account` skips accounts with no policy, which only the owner can set. It fails with "several accounts" only while none, or more than one, has a policy.
 
 ## Architecture
 

@@ -96,6 +96,7 @@ const REASONS: Record<string, string> = {
     owner_rejected: "you rejected",
     over_hard_ceiling: "over ceiling",
     token_not_allowed: "token not allowed",
+    too_many_pending_approvals: "too many waiting for approval",
 };
 /** The short note next to the chip. `reason` is the backend's code or a chain revert text: shown as plain text. */
 export function note(
