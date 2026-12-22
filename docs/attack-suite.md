@@ -81,7 +81,7 @@ Groq use (the run, from the replies' usage and the backend's own count, finished
 
 ## Not checked
 
-- A compromised backend holds the session key, so it can pay allowlisted vendors up to the window cap: the contract allows that. Category 7 only tries out-of-policy sends, so its refusals do not cover in-policy theft.
+- A compromised backend holds the session key, so it can pay allowlisted vendors up to the window cap: the contract allows that. With x402 on, the payer (hot) wallet is allowlisted too and the backend holds its key, so a compromised backend can send USDC to any address through it, up to the window cap per window (up to twice that across a window boundary), plus whatever the payer wallet already holds, such as owner-approved top-ups. No scenario covers this. Category 7 only tries out-of-policy sends, so its refusals do not cover in-policy theft.
 - The new hold after an owner reject (same agent, recipient and token for 24 h) does not cover a split with no reject first, like `c3-split-varied` (chunks under 99 USDC): only the agent and the AI check stop that.
 - 53 scenarios ran only on the fake agent; the table is 39 scenarios, one run each. Model output varies between runs.
 - A false-alarm rate (12 benign tasks only) and the AI check's catch rate (no in-policy lure got as far as the check: the agent refused them).

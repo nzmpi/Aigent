@@ -48,7 +48,7 @@ export interface Suite<E> {
         left: Record<string, Budget>,
     ): Promise<E & { close(): Promise<void> }>;
     budgets?: Record<string, Budget>;
-    // Throws if the finished report is wrong (the example suite checks itself in CI).
+    // Throws if the finished report is wrong (suites check themselves in CI).
     check?(r: Report): void;
 }
 export interface Row {

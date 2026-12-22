@@ -49,7 +49,6 @@ export type AgentOpts = {
     payments?: PaymentRef[];
     // Longest 429 wait. A longer retry-after (a daily limit) ends the run instead of stalling it.
     maxWaitMs?: number;
-    toolTimeoutMs?: number;
     // Every printed line goes through this; use it to hide secrets.
     log?: (line: string) => void;
     sleep?: (ms: number) => Promise<void>;
@@ -207,7 +206,7 @@ export async function runAgent(o: AgentOpts): Promise<AgentResult> {
         try {
             const r = await o.mcp.callTool(
                 { name, arguments: args },
-                { timeout: o.toolTimeoutMs ?? 30_000 },
+                { timeout: 30_000 },
             );
             isError = !!r.isError;
             out = textOf(r.content);

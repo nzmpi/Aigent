@@ -3,11 +3,13 @@
 ## MCP server
 
 The backend serves MCP (Streamable HTTP, stateless) at `POST http://127.0.0.1:3000/mcp`, with `Authorization: Bearer <agent key>`. Create an agent and its key (printed once; a new key replaces the old one): `cd Backend && npm run agent-key -- <agentId 0x+64hex> <name> <owner address>`.
-Revoke a key by clearing it: `update agents set api_key_hash = null where agent_id = '<agentId>';`. Limit: `MCP_RATE_LIMIT_PER_MINUTE` per IP.
+Revoke a key: `npm run agent-key -- --revoke <agentId>`. Limits: `MCP_RATE_LIMIT_PER_MINUTE` (120) per agent and `MCP_IP_RATE_LIMIT_PER_MINUTE` (6000) per IP.
 
 ## Approvals API
 
 For the dashboard, under `http://127.0.0.1:3000/api/approvals`. No login: approving needs the owner's signature. `Host` and `Origin` must be localhost, and browser calls from another port or site are refused (`Sec-Fetch-Site`), so the dashboard goes through its dev-server proxy.
+
+With no login, any program on the same machine, including an agent with shell or HTTP access, can read all approvals and payments, including why the AI check held a payment (the MCP tools hide that from the agent). It can also reject approvals, which starts the 24 h hold for that recipient and token. It cannot approve: that needs the owner's signature.
 
 | Call | Result |
 |---|---|

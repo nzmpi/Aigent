@@ -2,13 +2,14 @@
 // every tool, idempotency, approval, and isolation between agents. Needs DATABASE_URL.
 import { Client } from "@modelcontextprotocol/client";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq, inArray, sql } from "drizzle-orm";
 import * as s from "../src/db/schema.js";
 import { buildApp } from "../src/app.js";
-import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
+import { createAgentKey } from "../src/services/agentKeys.js";
 import { reject, sweepExpired } from "../src/services/approvals.js";
 import { sweepReceived } from "../src/services/intake.js";
 import { postFunding } from "../src/services/ledger.js";
@@ -20,7 +21,7 @@ const R = "0x" + "22".repeat(20); // allowlisted
 const X = "0x" + "33".repeat(20); // not allowlisted
 const W = 20_000n;
 
-const { db, drop } = await freshDb();
+const { db, url: dbUrl, drop } = await freshDb();
 const mcp = (maxPerMinutePerIp: number) => ({
     db,
     chainTime: async () => W * 86_400n,
@@ -136,8 +137,19 @@ try {
     );
     const rv = await mkAgent("revoked", 1);
     ok((await rpc(`Bearer ${rv.key}`)).status === 200, "valid key: 200");
-    await revokeAgentKey(db, rv.agent.id);
+    const revoke = (agentId: string) =>
+        spawnSync(
+            process.execPath,
+            ["--import", "tsx", "scripts/agent-key.ts", "--revoke", agentId],
+            { env: { ...process.env, DATABASE_URL: dbUrl }, encoding: "utf8" },
+        );
+    ok(revoke(rv.agent.agentId).status === 0, "agent-key --revoke");
     ok((await rpc(`Bearer ${rv.key}`)).status === 401, "revoked key: 401");
+    ok(
+        revoke(rv.agent.agentId).stderr.includes("has no key") &&
+            revoke("0x" + "f".repeat(64)).stderr.includes("no such agent"),
+        "--revoke says when there is no key or no agent",
+    );
     const old = await createAgentKey(db, rv.agent.id);
     const fresh = await createAgentKey(db, rv.agent.id);
     ok(

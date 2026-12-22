@@ -4,7 +4,6 @@
 import { runSuite, type Suite } from "./runner.js";
 
 const SUITES: Record<string, () => Promise<{ suite: Suite<any> }>> = {
-    example: () => import("./example.js"),
     attack: () => import("./attack.js"),
     "attack-fake": () =>
         import("./attack.js").then((m) => ({ suite: m.fakeSuite })),
