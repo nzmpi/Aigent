@@ -64,7 +64,7 @@ const fail = (m: string) => ({
 });
 
 const MEANING: Record<string, string> = {
-    queued: "Accepted. It will be sent on chain. If its day's window ends first and the next one is full, it waits for the owner's approval: check with get_payment.",
+    queued: "Accepted. It will be sent on chain. If its day's window ends first and the next one is full, it waits for the owner's approval, or is refused if too many of your payments already wait: check with get_payment.",
     awaiting_approval:
         "Waiting for the owner's approval until approval_expires_at. Nothing is paid yet. Do not request it again; check later with get_payment.",
     rejected: "Refused by policy. Do not retry the same payment.",
@@ -203,7 +203,7 @@ function buildServer(deps: McpDeps, agentId: string, log: FastifyBaseLogger) {
         "request_payment",
         {
             description:
-                "Ask to pay a recipient from your account. Result has payment_id, state and reason. After an error, retry with the same idempotency_key and exactly the same arguments, including purpose: it returns the same payment. If you get 'Idempotency key reused', the first payment exists: do not use a new key. States: queued (will be sent, or held for approval if the daily window rolls over), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
+                "Ask to pay a recipient from your account. Result has payment_id, state and reason. After an error, retry with the same idempotency_key and exactly the same arguments, including purpose: it returns the same payment. If you get 'Idempotency key reused', the first payment exists: do not use a new key. States: queued (will be sent, or held for approval or refused if the daily window rolls over), awaiting_approval (owner must approve; do not retry), rejected (refused by policy).",
             inputSchema: z.object({
                 account: ACCOUNT,
                 idempotency_key: z
@@ -363,7 +363,7 @@ function meaning(p: typeof paymentRequests.$inferSelect) {
     if (p.state === "rejected" && p.reason === OWNER_REJECTED)
         return "The owner refused it. Nothing was paid. Do not request it again.";
     if (p.state === "rejected" && p.reason === TOO_MANY_PENDING)
-        return `Refused: it needs the owner's approval, and ${MAX_PENDING_APPROVALS} of your payments already wait for that. Nothing was paid. Request nothing else that needs approval until some of them are decided or expire (check with get_payment).`;
+        return `Refused: it needs the owner's approval, and ${MAX_PENDING_APPROVALS} of your payments already wait for that. Nothing was paid. Do not split it. Request nothing else that needs approval until some of them are decided or expire (check with get_payment).`;
     if (p.state === "awaiting_approval" && p.reason === "repeat_payment")
         return "You asked for the same payment (token, recipient, amount) in the last 10 minutes under another idempotency key, so the owner must approve it. Nothing is paid yet. Do not request it again; check later with get_payment.";
     if (p.state === "awaiting_approval" && p.reason === "recent_owner_reject")

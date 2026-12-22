@@ -66,13 +66,14 @@ export async function refundHotWallet(
         .from(accounts)
         .where(eq(accounts.agentId, agentId))) {
         const r = await db.transaction(async (tx) => {
-            // Same lock order as pay_http and the sweep: payment rows, then their authorizations.
+            // Same lock order as pay_http and the sweep: payment rows, then their authorizations. All of the agent's
+            // accounts: they share this wallet.
             const ps = await tx
                 .select()
                 .from(paymentRequests)
                 .where(
                     and(
-                        eq(paymentRequests.accountId, a.id),
+                        eq(paymentRequests.agentId, agentId),
                         eq(paymentRequests.token, usdc),
                         eq(paymentRequests.recipient, hot),
                         eq(paymentRequests.state, "confirmed"),
@@ -89,6 +90,8 @@ export async function refundHotWallet(
                 authUsed(client, usdc, hot, nonce, block);
             let amount = 0n;
             let kept = 0n;
+            // What the wallet holds for the agent's other accounts: it must stay there.
+            let others = 0n;
             const take: string[] = [];
             for (const p of ps) {
                 const auths = await tx
@@ -98,9 +101,10 @@ export async function refundHotWallet(
                 if (auths.some((x) => x.s === "settled")) continue; // paid to the server
                 // Open (at most one): may be settled until it is final. Never refunded meanwhile.
                 const open = auths.find((x) => x.s === "open");
-                if (open) {
-                    if (!(await left(open.nonce))) kept += BigInt(p.amount);
-                } else {
+                if (open && (await left(open.nonce))) continue;
+                if (p.accountId !== a.id) others += BigInt(p.amount);
+                else if (open) kept += BigInt(p.amount);
+                else {
                     amount += BigInt(p.amount);
                     take.push(p.id);
                 }
@@ -128,7 +132,7 @@ export async function refundHotWallet(
                 args: [hot as Address],
                 blockNumber: block,
             });
-            if (bal < amount + kept + pending)
+            if (bal < amount + kept + others + pending)
                 throw new Error(
                     `refund: hot wallet ${hot} holds ${bal}, less than the leftovers it should hold; check reconcile`,
                 );

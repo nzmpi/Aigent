@@ -1040,11 +1040,84 @@ try {
         "refund: a wallet 1 unit short of what it owes is refused",
     );
     await send(usdc, usdcAbi, "transfer", [hot, 1n]);
-    const [again] = await refund();
+    // Another account of the agent shares the wallet, and its 500 is missing there.
+    const row = (accountId: string, key: string, amount: string) => ({
+        agentId: agent.id,
+        accountId,
+        idempotencyKey: key,
+        requestHash: "h",
+        requestId: key,
+        token: U,
+        recipient: hot,
+        amount,
+        purpose: "",
+        state: "confirmed" as const,
+        x402PayTo: payTo.toLowerCase(),
+        x402Url: "http://" + key,
+    });
+    const [acc2] = await db
+        .insert(s.accounts)
+        .values({
+            agentId: agent.id,
+            owner: owner.address.toLowerCase(),
+            nonce: "77",
+            address: "0x" + "77".repeat(20),
+        })
+        .returning();
+    const [theirs] = await db
+        .insert(s.paymentRequests)
+        .values(row(acc2.id, "theirs", "500"))
+        .returning();
+    const refusedNow = async (refunds: number) =>
+        /less than the leftovers/.test((await err(refund()))?.message ?? "") &&
+        (await db.select().from(s.x402Refunds)).length === refunds;
+    ok(
+        await refusedNow(1),
+        "refund: a leftover of another account missing from the wallet refuses it",
+    );
+    await db.insert(s.x402Auths).values({
+        paymentId: theirs.id,
+        nonce: toHex(crypto.getRandomValues(new Uint8Array(32))),
+        validBefore: (await chainTime()) + 100_000n,
+        status: "open",
+    });
+    ok(
+        await refusedNow(1),
+        "refund: an amount another account's open authorization can take, missing: refused",
+    );
+    await send(usdc, usdcAbi, "mint", [hot, 500n]);
+    const both = await refund();
+    const again = both.find((x) => x.account === accRow.address)!;
+    const other = both.find((x) => x.account === acc2.address)!;
     ok(
         again.amount === PRICE + 12n && again.kept === PRICE + 3n,
         "refund: finished items not yet closed don't block it; the open authorization's amount is kept",
     );
+    ok(
+        other.amount === 0n && other.kept === 500n && !other.refundId,
+        "refund: only the account's own leftovers are refunded; the other account's 500 stays",
+    );
+    // The refund just signed is not sent yet: its amount is not free for the next one.
+    const [extra] = await db
+        .insert(s.paymentRequests)
+        .values(row(accRow.id, "extra", "1"))
+        .returning();
+    ok(
+        await refusedNow(2),
+        "refund: a signed refund not sent yet still counts",
+    );
+    await pub.waitForTransactionReceipt({
+        hash: await asHot.writeContract({
+            address: usdc,
+            abi: erc20Abi,
+            functionName: "transfer",
+            args: [owner.address, 500n],
+        }),
+    });
+    await db.delete(s.x402Auths).where(eq(s.x402Auths.paymentId, theirs.id));
+    for (const { id } of [theirs, extra])
+        await db.delete(s.paymentRequests).where(eq(s.paymentRequests.id, id));
+    await db.delete(s.accounts).where(eq(s.accounts.id, acc2.id));
     resume();
     await until(async () => (await bal(hot)) === PRICE + 3n);
     await test.increaseTime({ seconds: 70 });
