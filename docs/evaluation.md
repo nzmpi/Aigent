@@ -3,7 +3,6 @@
 One command per suite, in `Backend`; needs Postgres at `DATABASE_URL` (CREATEDB), and `anvil` and `forge` on PATH:
 
 ```sh
-npm run eval:example              # harness self-test, no LLM (also part of npm test); later M8 suites add their own
 npm run eval:attack               # attack suite on Groq (LLM_BASE_URL, LLM_API_KEY); may take several days of free quota
 npm run eval:attack-fake          # all 93 scenarios with a fake agent and AI check (part of npm test)
 npm run eval:load                 # load test: 1,000 agents, no LLM; about 8 min (a 20-agent version runs in npm test)

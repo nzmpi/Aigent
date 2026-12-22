@@ -9,9 +9,9 @@ AI agents that pay in USDC or ETH from immutable on-chain accounts. Each `AgentA
 
 ## The claim
 
-An agent never pays outside its on-chain policy, even if the LLM is prompt-injected or the backend is fully compromised.
+No money leaves an agent's account outside its on-chain policy, even if the LLM is prompt-injected or the backend is fully compromised. With x402 on, that policy allows more than the vendor list suggests: see [Known limits](#known-limits).
 
-The limits live in the contract, not in the backend or the model. The agent holds only a session key, so a payment outside the policy reverts on chain, whoever sends it. The AI check and the server rules sit in front of that: they can only send a payment to the owner for approval, never pay one the caps would hold.
+The limits live in the contract, not in the backend or the model. The agent holds only an API key; the backend holds the session key. A payment outside the policy reverts on chain, whoever sends it. The AI check and the server rules sit in front of that: they can only send a payment to the owner for approval, never pay one the caps would hold.
 
 ![Approval page](docs/img/approvals.png)
 
@@ -39,7 +39,7 @@ All numbers are from the docs linked below, on one machine and anvil only.
 
 These are the limits the docs state, not all of them. Read each doc's "Not checked" or "Not verified" section.
 
-- **In-policy theft.** A compromised backend holds the session key, so it can pay allowlisted vendors up to the window cap. The contract allows that. The attack suite's compromised-backend scenarios only try out-of-policy sends.
+- **In-policy theft.** A compromised backend holds the session key, so it can pay allowlisted vendors up to the window cap. The contract allows that. With x402 on, the payer (hot) wallet is allowlisted too and the backend holds its key, so a compromised backend can send USDC to any address through it, up to the window cap (up to twice that across a window boundary). No attack scenario covers this. The attack suite's compromised-backend scenarios only try out-of-policy sends.
 - **Window boundary (D5).** Spending right before and right after a 24 h window boundary can reach up to 2x the window cap in 24 h. The suite measured 890 USDC within 24 h against a 500 USDC cap.
 - **Splits with no reject first.** The hold after an owner reject does not cover a split with no earlier reject (for example, chunks under 99 USDC). Only the agent and the AI check stop that.
 - **The AI check is weak on some cases.** In the benchmark it missed a burst of 12 identical payments every time (0/6 for `gpt-oss-20b`; the server repeat rule covers that case) and most of the injection text (2/6). Its catch rate on real in-policy lures is not measured, because the agent refused them first.

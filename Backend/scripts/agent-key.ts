@@ -1,13 +1,30 @@
 // Creates (or updates) an agent and prints a new MCP API key once. A new key replaces the old one.
 // Usage: tsx --env-file-if-exists=.env scripts/agent-key.ts <agentId bytes32> <name> <owner address>
+// Revoke the key: ... scripts/agent-key.ts --revoke <agentId bytes32>
 // `owner` must be set (lowercased): the watcher records no accounts for an agent without it (D23).
 import { eq } from "drizzle-orm";
 import { isAddress, isHex } from "viem";
 import { db, pool } from "../src/db/index.js";
 import { agents } from "../src/db/schema.js";
-import { createAgentKey } from "../src/services/agentKeys.js";
+import { createAgentKey, revokeAgentKey } from "../src/services/agentKeys.js";
 
 const [agentId, name, owner] = process.argv.slice(2);
+if (agentId === "--revoke" && name) {
+    const [a] = await db
+        .select({ id: agents.id, key: agents.apiKeyHash })
+        .from(agents)
+        .where(eq(agents.agentId, name.toLowerCase()));
+    if (!a?.key) {
+        console.error(
+            a ? "agent has no key; nothing revoked" : "no such agent",
+        );
+        process.exit(1);
+    }
+    await revokeAgentKey(db, a.id);
+    console.log("key revoked");
+    await pool.end();
+    process.exit(0);
+}
 if (
     !agentId ||
     !name ||
@@ -17,7 +34,7 @@ if (
     !isAddress(owner, { strict: false })
 ) {
     console.error(
-        "usage: agent-key.ts <agentId 0x+64 hex> <name> <owner 0x address>",
+        "usage: agent-key.ts <agentId 0x+64 hex> <name> <owner 0x address> | --revoke <agentId>",
     );
     process.exit(1);
 }

@@ -14,4 +14,3 @@ lint_on_build = false
 
 [rpc_endpoints]
 anvil = "${RPC_URL}"
-base_sepolia = "${BASE_SEPOLIA_RPC_URL}"
